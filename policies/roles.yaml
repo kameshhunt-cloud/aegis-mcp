@@ -11,6 +11,7 @@ roles:
     - cloudflare_docs
     - cloudflare_search
     - cloudflare_generate_report
+    - cloudflare_generate_multi_zone_report
   security:
     - k8s_security_audit
     - security_run_trivy_scan
@@ -27,6 +28,7 @@ roles:
     - cloudflare_search
     - cloudflare_execute
     - cloudflare_generate_report
+    - cloudflare_generate_multi_zone_report
   admin:
     - aws_list_ec2_instances
     - k8s_list_pods
@@ -47,3 +49,4 @@ roles:
     - cloudflare_execute
     - cloudflare_call
     - cloudflare_generate_report
+    - cloudflare_generate_multi_zone_report

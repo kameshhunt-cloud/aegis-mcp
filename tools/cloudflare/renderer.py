@@ -110,6 +110,121 @@ def _generate_sparkline(x_vals: list[str], y_vals: list[float | int], color: str
     return _fig_to_base64(fig)
 
 
+def _generate_stacked_area_chart(
+    x_vals: list[str],
+    series_dict: dict[str, list[float | int]],
+    title: str,
+    ylabel: str,
+    colors: list[str] | None = None,
+    xlabel: str = "Time (SGT)",
+) -> str:
+    """Generate stacked area chart for multi-series data (WAF actions, attack types, bot classes)."""
+    if not series_dict or not x_vals:
+        return ""
+
+    fig, ax = plt.subplots(figsize=(8.5, 2.8), dpi=160)
+
+    # Default color palette
+    if colors is None:
+        colors = ["#dc2626", "#f59e0b", "#10b981", "#3b82f6", "#8b5cf6", "#ec4899", "#64748b"]
+
+    # Stack the series
+    stacked_data = []
+    labels = []
+    for i, (label, vals) in enumerate(series_dict.items()):
+        if any(v > 0 for v in vals):
+            stacked_data.append(vals)
+            labels.append(label)
+
+    if not stacked_data:
+        return ""
+
+    indices = list(range(len(x_vals)))
+    bottom = [0] * len(x_vals)
+
+    for i, (vals, label) in enumerate(zip(stacked_data, labels)):
+        color = colors[i % len(colors)]
+        ax.fill_between(indices, bottom, [b + v for b, v in zip(bottom, vals)],
+                       color=color, alpha=0.7, label=label)
+        bottom = [b + v for b, v in zip(bottom, vals)]
+
+    ax.set_facecolor("#ffffff")
+    fig.patch.set_facecolor("#ffffff")
+
+    for spine in ax.spines.values():
+        spine.set_color("#cbd5e1")
+        spine.set_linewidth(0.7)
+
+    ax.grid(True, linestyle="--", alpha=0.4, color="#e2e8f0")
+    ax.tick_params(colors="#475569", labelsize=8.5, length=3)
+    ax.set_ylabel(ylabel, fontsize=8.5, color="#475569", fontweight="500")
+    if xlabel:
+        ax.set_xlabel(xlabel, fontsize=7.5, color="#64748b", labelpad=4)
+
+    ticks = _get_clean_ticks(len(x_vals), max_ticks=8)
+    tick_labels = [_format_date_label(x_vals[i], short=False) for i in ticks]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(tick_labels, rotation=0, ha="center")
+    ax.set_xlim(0, max(1, len(x_vals) - 1))
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda val, pos: _format_num(val)))
+
+    # Legend
+    if labels:
+        ax.legend(loc="upper left", fontsize=7.5, framealpha=0.9, ncol=min(len(labels), 4))
+
+    return _fig_to_base64(fig)
+
+
+def _generate_multi_line_chart(
+    x_vals: list[str],
+    series_dict: dict[str, list[float | int]],
+    title: str,
+    ylabel: str,
+    colors: list[str] | None = None,
+    xlabel: str = "Time (SGT)",
+) -> str:
+    """Generate multi-line chart for DNS response codes, record types."""
+    if not series_dict or not x_vals:
+        return ""
+
+    fig, ax = plt.subplots(figsize=(8.5, 2.8), dpi=160)
+
+    if colors is None:
+        colors = ["#10b981", "#dc2626", "#3b82f6", "#f59e0b", "#8b5cf6", "#ec4899", "#64748b"]
+
+    indices = list(range(len(x_vals)))
+
+    for i, (label, vals) in enumerate(series_dict.items()):
+        if any(v > 0 for v in vals):
+            color = colors[i % len(colors)]
+            ax.plot(indices, vals, color=color, linewidth=1.5, label=label, marker='o', markersize=2)
+
+    ax.set_facecolor("#ffffff")
+    fig.patch.set_facecolor("#ffffff")
+
+    for spine in ax.spines.values():
+        spine.set_color("#cbd5e1")
+        spine.set_linewidth(0.7)
+
+    ax.grid(True, linestyle="--", alpha=0.4, color="#e2e8f0")
+    ax.tick_params(colors="#475569", labelsize=8.5, length=3)
+    ax.set_ylabel(ylabel, fontsize=8.5, color="#475569", fontweight="500")
+    if xlabel:
+        ax.set_xlabel(xlabel, fontsize=7.5, color="#64748b", labelpad=4)
+
+    ticks = _get_clean_ticks(len(x_vals), max_ticks=8)
+    tick_labels = [_format_date_label(x_vals[i], short=False) for i in ticks]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(tick_labels, rotation=0, ha="center")
+    ax.set_xlim(0, max(1, len(x_vals) - 1))
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda val, pos: _format_num(val)))
+
+    if series_dict:
+        ax.legend(loc="upper left", fontsize=7.5, framealpha=0.9, ncol=min(len(series_dict), 4))
+
+    return _fig_to_base64(fig)
+
+
 def _generate_timeseries_chart(
     x_vals: list[str],
     y_vals: list[float | int],
@@ -173,6 +288,82 @@ def render_html_report(data: dict[str, Any]) -> str:
         "#7c3aed",
         xlabel=chart_xlabel,
     )
+
+    chart_requests_large = _generate_timeseries_chart(dates, series.get("requests", []), "Requests over time", "Requests", "#2563eb", xlabel=chart_xlabel)
+
+    # === New Template Charts ===
+    # WAF Actions stacked area (Traffic analysis - Page 5)
+    waf_dates = series.get("waf_actions_dates", dates)
+    waf_series = series.get("waf_action_series", {})
+    # Combine similar actions for cleaner chart
+    waf_combined = {}
+    if waf_series:
+        waf_combined["Blocked"] = [sum(x) for x in zip(
+            waf_series.get("block", [0]*len(waf_dates)),
+            waf_series.get("drop", [0]*len(waf_dates)),
+        )] if any(waf_series.get(k, [0]*len(waf_dates)) for k in ["block", "drop"]) else [0]*len(waf_dates)
+        waf_combined["Challenged"] = [sum(x) for x in zip(
+            waf_series.get("challenge", [0]*len(waf_dates)),
+            waf_series.get("jschallenge", [0]*len(waf_dates)),
+            waf_series.get("managed_challenge", [0]*len(waf_dates)),
+            waf_series.get("bic", [0]*len(waf_dates)),
+        )] if any(waf_series.get(k, [0]*len(waf_dates)) for k in ["challenge", "jschallenge", "managed_challenge", "bic"]) else [0]*len(waf_dates)
+        waf_combined["Allowed"] = waf_series.get("allow", [0]*len(waf_dates))
+        waf_combined["Logged"] = waf_series.get("log", [0]*len(waf_dates))
+    chart_waf_actions = _generate_stacked_area_chart(waf_dates, waf_combined, "WAF Actions Over Time", "Requests",
+                                                     colors=["#dc2626", "#f59e0b", "#10b981", "#3b82f6"], xlabel=chart_xlabel)
+
+    # Attack Types stacked area (Attack analysis - Page 5)
+    attack_dates = series.get("attack_types_dates", dates)
+    attack_series = series.get("attack_types_series", {})
+    chart_attack_types = _generate_stacked_area_chart(attack_dates, attack_series, "Attack Types Over Time", "Mitigated Events",
+                                                       colors=["#dc2626", "#f59e0b", "#8b5cf6", "#ec4899", "#64748b"], xlabel=chart_xlabel)
+
+    # Bot Traffic stacked area (Bot analysis - Page 6)
+    bot_dates = series.get("bot_dates", dates)
+    bot_series = series.get("bot_series", {})
+    bot_combined = {}
+    if bot_series:
+        bot_combined["Attack"] = bot_series.get("attack", [0]*len(bot_dates))
+        bot_combined["Likely Attack"] = bot_series.get("likely_attack", [0]*len(bot_dates))
+        bot_combined["Likely Clean"] = bot_series.get("likely_clean", [0]*len(bot_dates))
+        bot_combined["Clean"] = bot_series.get("clean", [0]*len(bot_dates))
+        bot_combined["Unknown"] = bot_series.get("unknown", [0]*len(bot_dates))
+    chart_bot_traffic = _generate_stacked_area_chart(bot_dates, bot_combined, "Bot Traffic Classification Over Time", "Requests",
+                                                      colors=["#dc2626", "#ef4444", "#f59e0b", "#10b981", "#64748b"], xlabel=chart_xlabel)
+
+    # DNS Response Codes multi-line (NOERROR, NXDOMAIN - Page 7)
+    dns_codes_dates = series.get("dns_codes_dates", dates)
+    dns_codes_series = series.get("dns_codes_series", {})
+    # Filter to main codes
+    dns_main_codes = {k: v for k, v in dns_codes_series.items() if k in ["NOERROR", "NXDOMAIN", "SERVFAIL", "REFUSED", "FORMERR"]}
+    chart_dns_codes = _generate_multi_line_chart(dns_codes_dates, dns_main_codes, "DNS Response Codes Over Time", "Queries",
+                                                  colors=["#10b981", "#dc2626", "#f59e0b", "#3b82f6", "#8b5cf6"], xlabel=chart_xlabel)
+
+    # Separate NOERROR chart (highlighted)
+    if "NOERROR" in dns_codes_series:
+        noerror_series = {"NOERROR": dns_codes_series["NOERROR"]}
+        chart_dns_noerror = _generate_multi_line_chart(dns_codes_dates, noerror_series, "DNS Queries by Response Code — NOERROR", "Queries",
+                                                        colors=["#10b981"], xlabel=chart_xlabel)
+    else:
+        chart_dns_noerror = ""
+
+    # Separate NXDOMAIN chart (highlighted)
+    if "NXDOMAIN" in dns_codes_series:
+        nxdomain_series = {"NXDOMAIN": dns_codes_series["NXDOMAIN"]}
+        chart_dns_nxdomain = _generate_multi_line_chart(dns_codes_dates, nxdomain_series, "DNS Queries by Response Code — NXDOMAIN", "Queries",
+                                                         colors=["#dc2626"], xlabel=chart_xlabel)
+    else:
+        chart_dns_nxdomain = ""
+
+    # DNS Record Types multi-line (Page 8)
+    dns_types_dates = series.get("dns_types_dates", dates)
+    dns_types_series = series.get("dns_types_series", {})
+    # Top 6 record types
+    top_types = sorted(dns_types_series.items(), key=lambda x: sum(x[1]), reverse=True)[:6]
+    dns_top_types = {k: v for k, v in top_types}
+    chart_dns_types = _generate_multi_line_chart(dns_types_dates, dns_top_types, "DNS Record Types Over Time", "Queries",
+                                                  colors=["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#dc2626"], xlabel=chart_xlabel)
 
     # HTML / CSS Template
     html = f"""<!DOCTYPE html>
@@ -542,6 +733,12 @@ def render_html_report(data: dict[str, Any]) -> str:
       Total visits (browser sessions): <b>{_format_exact(summary['total_visits'])}</b> ({_format_num(summary['total_visits'])}) &nbsp;|&nbsp; Distinct visitors (30-day HLL): <b>{_format_exact(summary.get('distinct_visitors', summary['total_visits']))}</b> ({_format_num(summary.get('distinct_visitors', summary['total_visits']))})
     </div>
 
+    <div class="section-title" style="margin-top: 14px;">Requests Over Time</div>
+    <div class="large-chart">
+      <img src="{chart_requests_large}" alt="Requests over time">
+    </div>
+
+    <div class="section-title" style="margin-top: 14px;">Visits Over Time</div>
     <div class="large-chart">
       <img src="{chart_visits_large}" alt="Visits over time">
     </div>
@@ -613,6 +810,11 @@ def render_html_report(data: dict[str, Any]) -> str:
       <div style="font-size: 10.5px; color: #64748b;">HTTP Traffic – API Requests & Hostnames ({tz_label})</div>
     </div>
 
+    <div class="section-title">HTTP Traffic – Visits ({_format_exact(summary['total_visits'])})</div>
+    <div class="large-chart">
+      <img src="{chart_visits_large}" alt="Visits over time">
+    </div>
+
     <div class="section-title">HTTP Traffic – Dedicated API Requests ({_format_exact(summary['api_requests'])})</div>
     <div style="font-size: 11px; color: #64748b; margin-bottom: 8px;">
       Direct backend API endpoints and microservices traffic.
@@ -671,15 +873,15 @@ def render_html_report(data: dict[str, Any]) -> str:
       </div>
     </div>
 
-    <div class="section-title">Top Attack Classifications & Rulesets</div>
-    <table class="data-table">
-      <thead>
-        <tr><th>#</th><th>Threat Classification / Rule Group</th><th>Mitigated Events</th><th>Threat Share</th><th>Action Taken</th></tr>
-      </thead>
-      <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td><b>{a['type']}</b></td><td>{_format_exact(a['count'])}</td><td>{a.get('share', 'N/A')}</td><td><span class='badge badge-red'>{a.get('action', 'Blocked')}</span></td></tr>" for i, a in enumerate(breakdowns.get("top_attack_types", [])[:5]))}
-      </tbody>
-    </table>
+    <div class="section-title">Traffic Analysis – WAF Actions Over Time</div>
+    <div class="large-chart">
+      <img src="{chart_waf_actions}" alt="WAF Actions Over Time">
+    </div>
+
+    <div class="section-title">Attack Analysis – Attack Types Over Time</div>
+    <div class="large-chart">
+      <img src="{chart_attack_types}" alt="Attack Types Over Time">
+    </div>
 
     <div class="section-title" style="margin-top: 14px;">Top Attacked Endpoints / APIs</div>
     <table class="data-table">
@@ -727,6 +929,29 @@ def render_html_report(data: dict[str, Any]) -> str:
       <div class="kpi-box">
         <div class="kpi-box-val">{summary['p95_edge_ms']} ms</div>
         <div class="kpi-box-lbl">P95 Response Time</div>
+      </div>
+    </div>
+
+    <div class="section-title">Bot Analysis &#8211; Bot Traffic Classification Over Time</div>
+    <div class="large-chart">
+      <img src="{chart_bot_traffic}" alt="Bot Traffic Classification Over Time">
+    </div>
+
+    <div class="section-title">Top Statistics</div>
+    <div class="large-chart" style="text-align: center; padding: 20px;">
+      <div style="display: inline-grid; grid-template-columns: repeat(3, 1fr); gap: 20px; max-width: 100%;">
+        <div style="text-align: center;">
+          <div style="font-size: 24px; font-weight: 800; color: #b91c1c;">{_format_exact(summary['waf_blocked_requests'])}</div>
+          <div style="font-size: 11px; color: #64748b; font-weight: 600;">WAF Blocked</div>
+        </div>
+        <div style="text-align: center;">
+          <div style="font-size: 24px; font-weight: 800; color: #b45309;">{_format_exact(summary['waf_challenged_requests'])}</div>
+          <div style="font-size: 11px; color: #64748b; font-weight: 600;">WAF Challenged</div>
+        </div>
+        <div style="text-align: center;">
+          <div style="font-size: 24px; font-weight: 800; color: #15803d;">{_format_exact(summary['waf_allowed_requests'])}</div>
+          <div style="font-size: 11px; color: #64748b; font-weight: 600;">Clean / Allowed</div>
+        </div>
       </div>
     </div>
 
@@ -805,6 +1030,16 @@ def render_html_report(data: dict[str, Any]) -> str:
       </div>
     </div>
 
+    <div class="section-title">DNS Queries by Response Code &#8211; NOERROR</div>
+    <div class="large-chart">
+      <img src="{chart_dns_noerror}" alt="DNS Queries by Response Code — NOERROR">
+    </div>
+
+    <div class="section-title">DNS Queries by Response Code &#8211; NXDOMAIN</div>
+    <div class="large-chart">
+      <img src="{chart_dns_nxdomain}" alt="DNS Queries by Response Code — NXDOMAIN">
+    </div>
+
     <div class="section-title">Top Queried Domains & Records</div>
     <table class="data-table">
       <thead>
@@ -835,6 +1070,10 @@ def render_html_report(data: dict[str, Any]) -> str:
     </div>
 
     <div class="section-title">DNS Queries by Record Type</div>
+    <div class="large-chart">
+      <img src="{chart_dns_types}" alt="DNS Record Types Over Time">
+    </div>
+
     <table class="data-table">
       <thead>
         <tr><th>#</th><th>Record Type</th><th>Query Count</th><th>Percentage</th></tr>

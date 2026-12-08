@@ -37,6 +37,7 @@ from tools.cloudflare.api import (
     cloudflare_execute as _cloudflare_execute,
     cloudflare_call as _cloudflare_call,
     cloudflare_generate_report as _cloudflare_generate_report,
+    cloudflare_generate_multi_zone_report as _cloudflare_generate_multi_zone_report,
 )
 
 settings = load_settings()
@@ -299,11 +300,31 @@ def cloudflare_generate_report(
     output_html: str = "",
     api_token: str = "",
     timezone: str = "SGT",
+    use_cache: bool = True,
+    cache_ttl: int = 3600,
     token: str = "",
 ) -> dict:
     """Generate a comprehensive executive PDF & HTML overview report for a Cloudflare zone."""
     _authorize(token, "cloudflare_generate_report")
-    return _cloudflare_generate_report(zone, days, output_pdf, output_html, api_token, timezone=timezone)
+    return _cloudflare_generate_report(zone, days, output_pdf, output_html, api_token, timezone=timezone, use_cache=use_cache, cache_ttl=cache_ttl)
+
+
+@mcp.tool()
+@audit_tool_call("cloudflare_generate_multi_zone_report")
+def cloudflare_generate_multi_zone_report(
+    zones: list[str],
+    days: int = 30,
+    output_pdf: str = "",
+    output_html: str = "",
+    api_token: str = "",
+    timezone: str = "SGT",
+    use_cache: bool = True,
+    cache_ttl: int = 3600,
+    token: str = "",
+) -> dict:
+    """Generate a combined executive PDF & HTML overview report for multiple Cloudflare zones."""
+    _authorize(token, "cloudflare_generate_multi_zone_report")
+    return _cloudflare_generate_multi_zone_report(zones, days, output_pdf, output_html, api_token, timezone=timezone, use_cache=use_cache, cache_ttl=cache_ttl)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ const { spawnSync } = require("child_process");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const REQUIREMENTS_FILE = path.join(PROJECT_ROOT, "requirements.txt");
-const RUNTIME_ROOT = process.env.AEGIS_HOME || path.join(os.homedir(), ".aegis-mcp");
+const RUNTIME_ROOT =
+  process.env.AEGIS_HOME || path.join(os.homedir(), ".aegis-mcp");
 const VENV_DIR = path.join(RUNTIME_ROOT, "venv");
 const REQUIREMENTS_STAMP = path.join(RUNTIME_ROOT, ".requirements.sha256");
 const IS_WINDOWS = process.platform === "win32";
@@ -20,7 +21,7 @@ function run(command, args, options = {}) {
     cwd: PROJECT_ROOT,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-    ...options
+    ...options,
   });
 
   if (DEBUG && result.stdout) {
@@ -45,33 +46,42 @@ function candidatePythonCommands() {
   const override = process.env.AEGIS_PYTHON;
   if (override && override.trim()) {
     const pieces = override.trim().split(/\s+/);
-    return [{ command: pieces[0], prefixArgs: pieces.slice(1), label: override.trim() }];
+    return [
+      {
+        command: pieces[0],
+        prefixArgs: pieces.slice(1),
+        label: override.trim(),
+      },
+    ];
   }
 
   if (IS_WINDOWS) {
     return [
       { command: "py", prefixArgs: ["-3"], label: "py -3" },
       { command: "python", prefixArgs: [], label: "python" },
-      { command: "python3", prefixArgs: [], label: "python3" }
+      { command: "python3", prefixArgs: [], label: "python3" },
     ];
   }
 
   return [
     { command: "python3", prefixArgs: [], label: "python3" },
-    { command: "python", prefixArgs: [], label: "python" }
+    { command: "python", prefixArgs: [], label: "python" },
   ];
 }
 
 function findWorkingPython() {
   for (const candidate of candidatePythonCommands()) {
-    const versionCheck = run(candidate.command, [...candidate.prefixArgs, "--version"]);
+    const versionCheck = run(candidate.command, [
+      ...candidate.prefixArgs,
+      "--version",
+    ]);
     if (versionCheck.status === 0) {
       return candidate;
     }
   }
 
   throw new Error(
-    "Python 3.12+ was not found. Install Python and make sure it is on PATH, or set AEGIS_PYTHON."
+    "Python 3.12+ was not found. Install Python and make sure it is on PATH, or set AEGIS_PYTHON.",
   );
 }
 
@@ -102,7 +112,12 @@ function ensureVirtualEnvironment(python) {
     return;
   }
 
-  const created = run(python.command, [...python.prefixArgs, "-m", "venv", VENV_DIR]);
+  const created = run(python.command, [
+    ...python.prefixArgs,
+    "-m",
+    "venv",
+    VENV_DIR,
+  ]);
   if (created.status !== 0) {
     throwCommandError(created, "Failed to create Python virtual environment.");
   }
@@ -116,10 +131,13 @@ function installDependencies(pythonInVenv) {
     "--disable-pip-version-check",
     "--quiet",
     "--upgrade",
-    "pip"
+    "pip",
   ]);
   if (pipUpgrade.status !== 0) {
-    throwCommandError(pipUpgrade, "Failed to upgrade pip in virtual environment.");
+    throwCommandError(
+      pipUpgrade,
+      "Failed to upgrade pip in virtual environment.",
+    );
   }
 
   const pipInstall = run(pythonInVenv, [
@@ -129,7 +147,7 @@ function installDependencies(pythonInVenv) {
     "--disable-pip-version-check",
     "--quiet",
     "-r",
-    REQUIREMENTS_FILE
+    REQUIREMENTS_FILE,
   ]);
   if (pipInstall.status !== 0) {
     throwCommandError(pipInstall, "Failed to install Python dependencies.");
@@ -158,12 +176,12 @@ function ensurePythonEnvironment() {
   return {
     projectRoot: PROJECT_ROOT,
     pythonInVenv,
-    scriptsDir: venvScriptsPath()
+    scriptsDir: venvScriptsPath(),
   };
 }
 
 module.exports = {
-  ensurePythonEnvironment
+  ensurePythonEnvironment,
 };
 
 if (require.main === module) {

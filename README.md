@@ -3,10 +3,10 @@
   <h1>🛡️ Aegis MCP Server</h1>
   <p><b>Aegis MCP is an open-source, DevSecOps-focused Model Context Protocol server that allows AI agents to safely interact with cloud infrastructure, CI/CD systems, and security tooling.</b></p>
 
-  [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-  [![Python version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
-  [![MCP Protocol](https://img.shields.io/badge/MCP-Server-green.svg)](https://modelcontextprotocol.io/)
-  [![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://www.docker.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Python version](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
+[![MCP Protocol](https://img.shields.io/badge/MCP-Server-green.svg)](https://modelcontextprotocol.io/)
+[![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://www.docker.com/)
 
   <div align="center" style="margin-top: 20px;">
     <a href="https://www.producthunt.com/products/aegis-mcp?embed=true&utm_source=embed&utm_medium=post_embed" target="_blank" rel="noopener">
@@ -127,24 +127,26 @@ MEDIUM: 7
 ```
 
 ### Cloud & DevOps
-| Tool | Description |
-|------|-------------|
-| `aws_list_ec2_instances` | List EC2 instances in a specific AWS region |
-| `aws_check_s3_public_access` | Audit S3 buckets for public access settings |
-| `k8s_list_pods` | List Kubernetes pods in a given namespace |
-| `cicd_pipeline_status` | Fetch CI/CD pipeline execution status |
-| `git_recent_commits` | Fetch recent commit history from the active Git repo |
+
+| Tool                         | Description                                          |
+| ---------------------------- | ---------------------------------------------------- |
+| `aws_list_ec2_instances`     | List EC2 instances in a specific AWS region          |
+| `aws_check_s3_public_access` | Audit S3 buckets for public access settings          |
+| `k8s_list_pods`              | List Kubernetes pods in a given namespace            |
+| `cicd_pipeline_status`       | Fetch CI/CD pipeline execution status                |
+| `git_recent_commits`         | Fetch recent commit history from the active Git repo |
 
 ### Jenkins CI/CD
-| Tool | Description |
-|------|-------------|
-| `jenkins_list_jobs` | List all jobs on a Jenkins server |
-| `jenkins_get_job_info` | Get detailed info about a specific job (build history, health) |
-| `jenkins_create_job` | Create a new Jenkins job from XML config |
-| `jenkins_trigger_build` | Trigger a build with optional parameters (JSON) |
-| `jenkins_get_build_info` | Get result, duration, and status of a specific build |
-| `jenkins_get_build_log` | Fetch console output of a build |
-| `jenkins_delete_job` | Delete a Jenkins job |
+
+| Tool                     | Description                                                    |
+| ------------------------ | -------------------------------------------------------------- |
+| `jenkins_list_jobs`      | List all jobs on a Jenkins server                              |
+| `jenkins_get_job_info`   | Get detailed info about a specific job (build history, health) |
+| `jenkins_create_job`     | Create a new Jenkins job from XML config                       |
+| `jenkins_trigger_build`  | Trigger a build with optional parameters (JSON)                |
+| `jenkins_get_build_info` | Get result, duration, and status of a specific build           |
+| `jenkins_get_build_log`  | Fetch console output of a build                                |
+| `jenkins_delete_job`     | Delete a Jenkins job                                           |
 
 > [!TIP]
 > **Jenkins tools require per-call credentials** — pass `url`, `username`, and `api_token` with each call. No global env vars needed.
@@ -153,32 +155,40 @@ MEDIUM: 7
 
 These tools call [Cloudflare's API MCP server](https://mcp.cloudflare.com/mcp). Pass a Cloudflare API token on each call. The token's own permissions decide what `execute` and `cloudflare_call` can change.
 
-| Tool | Description |
-|------|-------------|
-| `cloudflare_whoami` | Show the user or account behind the API token |
-| `cloudflare_docs` | Search Cloudflare developer documentation |
-| `cloudflare_search` | Run JavaScript against the OpenAPI spec to find endpoints |
-| `cloudflare_execute` | Run JavaScript that calls `cloudflare.request()` |
-| `cloudflare_call` | Call any current or later tool on the Cloudflare MCP server |
-| `cloudflare_generate_report` | Generate an 8-page executive PDF & HTML overview report with charts |
+| Tool                                    | Description                                                         |
+| --------------------------------------- | ------------------------------------------------------------------- |
+| `cloudflare_whoami`                     | Show the user or account behind the API token                       |
+| `cloudflare_docs`                       | Search Cloudflare developer documentation                           |
+| `cloudflare_search`                     | Run JavaScript against the OpenAPI spec to find endpoints           |
+| `cloudflare_execute`                    | Run JavaScript that calls `cloudflare.request()`                    |
+| `cloudflare_call`                       | Call any current or later tool on the Cloudflare MCP server         |
+| `cloudflare_generate_report`            | Generate an 8-page executive PDF & HTML overview report with charts |
+| `cloudflare_generate_multi_zone_report` | Generate a combined executive report for multiple zones             |
+
+**New Features:**
+
+- **Query Caching** — GraphQL/REST responses are cached to disk (`.cache/cloudflare_analytics/`) with configurable TTL (default: 1 hour). Repeated report generation for the same zone/period reuses cached data, significantly reducing API calls and latency.
+- **Multi-Zone Reports** — Generate a single combined executive report comparing multiple Cloudflare zones side-by-side with aggregate KPIs.
 
 `cloudflare_call` is the extension point. A new Cloudflare operation does not need a new Aegis tool: pass the remote tool name and a JSON arguments object. Set `CLOUDFLARE_MCP_URL` only if you are not using `https://mcp.cloudflare.com/mcp`. For one-endpoint tools, point that URL at `https://mcp.cloudflare.com/mcp?codemode=false`.
 
 ### Application Security & SAST
-| Tool | Description |
-|------|-------------|
-| `security_semgrep_scan` | Run Semgrep SAST scan on a local directory or file |
-| `security_run_trivy_scan` | Run Trivy vulnerability scan on a container image |
-| `security_scan_secrets` | Scan files/directories for exposed secrets |
-| `security_check_dependencies` | Check dependency files for known CVEs via OSV.dev |
+
+| Tool                          | Description                                        |
+| ----------------------------- | -------------------------------------------------- |
+| `security_semgrep_scan`       | Run Semgrep SAST scan on a local directory or file |
+| `security_run_trivy_scan`     | Run Trivy vulnerability scan on a container image  |
+| `security_scan_secrets`       | Scan files/directories for exposed secrets         |
+| `security_check_dependencies` | Check dependency files for known CVEs via OSV.dev  |
 
 ### Network & Infrastructure Security
-| Tool | Description |
-|------|-------------|
-| `k8s_security_audit` | Audit Kubernetes clusters (privileged containers, wildcard RBAC, etc.) |
-| `network_port_scan` | TCP port scan to detect exposed services |
-| `security_check_ssl_certificate` | Validate SSL/TLS certificate details and expiry |
-| `security_check_http_headers` | Audit URLs for security headers (HSTS, CSP, etc.) |
+
+| Tool                             | Description                                                            |
+| -------------------------------- | ---------------------------------------------------------------------- |
+| `k8s_security_audit`             | Audit Kubernetes clusters (privileged containers, wildcard RBAC, etc.) |
+| `network_port_scan`              | TCP port scan to detect exposed services                               |
+| `security_check_ssl_certificate` | Validate SSL/TLS certificate details and expiry                        |
+| `security_check_http_headers`    | Audit URLs for security headers (HSTS, CSP, etc.)                      |
 
 > [!IMPORTANT]
 > **SAST (Semgrep scan) works only on Agent IDEs (e.g., Antigravity, Cursor) or Claude Co-work.**
@@ -248,6 +258,7 @@ Add to your MCP config (e.g., `mcp_config.json`):
 ### Claude Desktop
 
 Add to `claude_desktop_config.json`:
+
 - **Windows**: `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Roaming\Claude\`
 - **Mac**: `~/Library/Application Support/Claude/`
 
@@ -293,15 +304,15 @@ docker run -p 8000:8000 aegis-mcp
 
 ## ⚙️ Configuration
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `MCP_AUTH_DISABLED` | Disable JWT auth (auto-set for stdio) | `false` |
-| `MCP_SERVICE_NAME` | Name of the MCP service | `aegis` |
-| `MCP_ENV` | Environment (`dev`, `staging`, `prod`) | `dev` |
-| `MCP_ROLES_FILE` | Path to roles policy YAML | `policies/roles.yaml` |
-| `MCP_SCOPES_FILE` | Path to scopes policy YAML | `policies/scope_rules.yaml` |
-| `OIDC_ISSUER` | Expected JWT `iss` claim | *None* |
-| `OIDC_AUDIENCE` | Expected JWT `aud` claim | *None* |
+| Variable            | Description                            | Default                     |
+| ------------------- | -------------------------------------- | --------------------------- |
+| `MCP_AUTH_DISABLED` | Disable JWT auth (auto-set for stdio)  | `false`                     |
+| `MCP_SERVICE_NAME`  | Name of the MCP service                | `aegis`                     |
+| `MCP_ENV`           | Environment (`dev`, `staging`, `prod`) | `dev`                       |
+| `MCP_ROLES_FILE`    | Path to roles policy YAML              | `policies/roles.yaml`       |
+| `MCP_SCOPES_FILE`   | Path to scopes policy YAML             | `policies/scope_rules.yaml` |
+| `OIDC_ISSUER`       | Expected JWT `iss` claim               | _None_                      |
+| `OIDC_AUDIENCE`     | Expected JWT `aud` claim               | _None_                      |
 
 ---
 
@@ -358,7 +369,9 @@ The `@audit_tool_call` decorator emits structured JSON logs for every invocation
 ## 🛣️ Roadmap
 
 - [x] Jenkins CI/CD integration (list, create, trigger, inspect, delete jobs) ✅
-- [ ] Terraform security scanner
+- [x] Terraform security scanner ✅
+- [x] Multi-zone Cloudflare executive reports ✅
+- [x] Query caching for Cloudflare analytics ✅
 - [ ] IAM policy risk detection
 - [ ] Kubernetes misconfiguration scanner (Basic `k8s_security_audit` implemented!)
 - [ ] GitHub Actions security audit

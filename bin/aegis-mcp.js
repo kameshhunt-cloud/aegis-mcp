@@ -18,14 +18,18 @@ function main() {
   const env = {
     ...process.env,
     MCP_AUTH_DISABLED: process.env.MCP_AUTH_DISABLED || "true",
-    PATH: `${runtime.scriptsDir}${path.delimiter}${process.env.PATH || ""}`
+    PATH: `${runtime.scriptsDir}${path.delimiter}${process.env.PATH || ""}`,
   };
 
-  const child = spawn(runtime.pythonInVenv, [runScript, ...process.argv.slice(2)], {
-    cwd: runtime.projectRoot,
-    env,
-    stdio: "inherit"
-  });
+  const child = spawn(
+    runtime.pythonInVenv,
+    [runScript, ...process.argv.slice(2)],
+    {
+      cwd: runtime.projectRoot,
+      env,
+      stdio: "inherit",
+    },
+  );
 
   child.on("error", (error) => {
     console.error(`[aegis-mcp] Failed to start MCP server: ${error.message}`);

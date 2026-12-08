@@ -118,6 +118,8 @@ def cloudflare_generate_report(
     output_html: str = "",
     api_token: str = "",
     timezone: str = "SGT",
+    use_cache: bool = True,
+    cache_ttl: int = 3600,
 ) -> dict[str, Any]:
     """Generate a comprehensive executive PDF & HTML report for a Cloudflare zone."""
     from tools.cloudflare.report import generate_cloudflare_report
@@ -129,4 +131,31 @@ def cloudflare_generate_report(
         output_html=output_html,
         token=api_token,
         timezone=timezone,
+        use_cache=use_cache,
+        cache_ttl=cache_ttl,
+    )
+
+
+def cloudflare_generate_multi_zone_report(
+    zones: list[str],
+    days: int = 30,
+    output_pdf: str = "",
+    output_html: str = "",
+    api_token: str = "",
+    timezone: str = "SGT",
+    use_cache: bool = True,
+    cache_ttl: int = 3600,
+) -> dict[str, Any]:
+    """Generate a combined executive PDF & HTML report for multiple Cloudflare zones."""
+    from tools.cloudflare.report import generate_multi_zone_report
+
+    return generate_multi_zone_report(
+        zone_identifiers=zones,
+        days=days,
+        output_pdf=output_pdf,
+        output_html=output_html,
+        token=api_token,
+        timezone=timezone,
+        use_cache=use_cache,
+        cache_ttl=cache_ttl,
     )
