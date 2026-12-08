@@ -277,7 +277,7 @@ def render_html_report(data: dict[str, Any]) -> str:
     chart_bytes = _generate_sparkline(dates, series.get("bytes_mb", []), "#6366f1")
     chart_cached_bytes = _generate_sparkline(dates, series.get("cached_bytes_mb", []), "#8b5cf6")
 
-    chart_visits_large = _generate_timeseries_chart(dates, series.get("uniques", []), "Visits over time", "Visits", "#2563eb", xlabel=chart_xlabel)
+    chart_visits_large = _generate_timeseries_chart(dates, series.get("visits", series.get("uniques", [])), "Visits over time", "Visits", "#2563eb", xlabel=chart_xlabel)
     chart_data_transfer = _generate_timeseries_chart(dates, series.get("bytes_mb", []), "Data transfer over time", "MB", "#0284c7", xlabel=chart_xlabel)
     chart_pageviews = _generate_timeseries_chart(dates, series.get("pageviews", []), "Page views over time", "Page views", "#059669", xlabel=chart_xlabel)
     chart_api_reqs = _generate_timeseries_chart(
@@ -308,7 +308,10 @@ def render_html_report(data: dict[str, Any]) -> str:
             waf_series.get("managed_challenge", [0]*len(waf_dates)),
             waf_series.get("bic", [0]*len(waf_dates)),
         )] if any(waf_series.get(k, [0]*len(waf_dates)) for k in ["challenge", "jschallenge", "managed_challenge", "bic"]) else [0]*len(waf_dates)
-        waf_combined["Allowed"] = waf_series.get("allow", [0]*len(waf_dates))
+        waf_combined["Allowed / Skipped"] = [sum(x) for x in zip(
+            waf_series.get("allow", [0]*len(waf_dates)),
+            waf_series.get("skip", [0]*len(waf_dates)),
+        )] if any(waf_series.get(k, [0]*len(waf_dates)) for k in ["allow", "skip"]) else [0]*len(waf_dates)
         waf_combined["Logged"] = waf_series.get("log", [0]*len(waf_dates))
     chart_waf_actions = _generate_stacked_area_chart(waf_dates, waf_combined, "WAF Actions Over Time", "Requests",
                                                      colors=["#dc2626", "#f59e0b", "#10b981", "#3b82f6"], xlabel=chart_xlabel)
@@ -719,7 +722,7 @@ def render_html_report(data: dict[str, Any]) -> str:
             <li>Page Views ({_format_exact(summary['page_views'])})</li>
             <li>Total Visits / Sessions ({_format_exact(summary['total_visits'])})</li>
             <li>Unique Visitors / 30d Distinct ({_format_exact(summary.get('distinct_visitors', summary['total_visits']))} | {_format_num(summary.get('distinct_visitors', summary['total_visits']))})</li>
-            <li>API Requests ({_format_exact(summary['api_requests'])})</li>
+            <li>Non-Pageview Requests ({_format_exact(summary['api_requests'])})</li>
           </ol>
         </li>
         <li>Security Analytics (WAF Actions, Attack Types, Top Attacked URLs, Attacking IPs)</li>
@@ -750,7 +753,7 @@ def render_html_report(data: dict[str, Any]) -> str:
       </div>
       <div class="kpi-box">
         <div class="kpi-box-val">{_format_exact(summary['api_requests'])}</div>
-        <div class="kpi-box-lbl">API Requests</div>
+        <div class="kpi-box-lbl">Non-Pageview Requests</div>
       </div>
       <div class="kpi-box">
         <div class="kpi-box-val">{_format_exact(summary['page_views'])}</div>
@@ -815,9 +818,9 @@ def render_html_report(data: dict[str, Any]) -> str:
       <img src="{chart_visits_large}" alt="Visits over time">
     </div>
 
-    <div class="section-title">HTTP Traffic – Dedicated API Requests ({_format_exact(summary['api_requests'])})</div>
+    <div class="section-title">HTTP Traffic – Non-Pageview Requests ({_format_exact(summary['api_requests'])})</div>
     <div style="font-size: 11px; color: #64748b; margin-bottom: 8px;">
-      Direct backend API endpoints and microservices traffic.
+      API endpoints, static assets, redirects, and mitigated traffic (Total Requests minus Page Views).
     </div>
 
     <div class="large-chart">
@@ -830,7 +833,7 @@ def render_html_report(data: dict[str, Any]) -> str:
         <tr><th>#</th><th>Hostname / FQDN</th><th>Total Requests</th><th>Traffic Share</th></tr>
       </thead>
       <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td><b>{h['host']}</b></td><td>{_format_exact(h['count'])}</td><td>{round(h['count']/summary['total_requests']*100, 1) if summary['total_requests'] else 0}%</td></tr>" for i, h in enumerate(breakdowns.get("top_hosts", [])[:5]))}
+        {"".join(f"<tr><td>{i+1}</td><td><b>{h['host']}</b></td><td>{_format_exact(h['count'])}</td><td>{round(h['count']/(summary.get('adaptive_total') or summary['total_requests'])*100, 1) if (summary.get('adaptive_total') or summary['total_requests']) else 0}%</td></tr>" for i, h in enumerate(breakdowns.get("top_hosts", [])[:5]))}
       </tbody>
     </table>
 
@@ -916,7 +919,7 @@ def render_html_report(data: dict[str, Any]) -> str:
     <div class="kpi-grid">
       <div class="kpi-box">
         <div class="kpi-box-val" style="color: #b91c1c;">{summary['bot_traffic_pct']}%</div>
-        <div class="kpi-box-lbl">Bot / Attack Traffic %</div>
+        <div class="kpi-box-lbl">WAF Attack / Threat %</div>
       </div>
       <div class="kpi-box">
         <div class="kpi-box-val">{summary['rate_4xx']}%</div>
@@ -932,9 +935,9 @@ def render_html_report(data: dict[str, Any]) -> str:
       </div>
     </div>
 
-    <div class="section-title">Bot Analysis &#8211; Bot Traffic Classification Over Time</div>
+    <div class="section-title">WAF Attack Analysis &#8211; Attack Score Classification Over Time</div>
     <div class="large-chart">
-      <img src="{chart_bot_traffic}" alt="Bot Traffic Classification Over Time">
+      <img src="{chart_bot_traffic}" alt="WAF Attack Score Classification Over Time">
     </div>
 
     <div class="section-title">Top Statistics</div>
@@ -971,7 +974,7 @@ def render_html_report(data: dict[str, Any]) -> str:
         <tr><th>#</th><th>Country</th><th>Total Requests</th><th>Percentage</th></tr>
       </thead>
       <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td>{c['country']}</td><td>{_format_exact(c['count'])}</td><td>{round(c['count']/summary['total_requests']*100, 1) if summary['total_requests'] else 0}%</td></tr>" for i, c in enumerate(breakdowns.get("top_countries", [])[:5]))}
+        {"".join(f"<tr><td>{i+1}</td><td>{c['country']}</td><td>{_format_exact(c['count'])}</td><td>{round(c['count']/(summary.get('adaptive_total') or summary['total_requests'])*100, 1) if (summary.get('adaptive_total') or summary['total_requests']) else 0}%</td></tr>" for i, c in enumerate(breakdowns.get("top_countries", [])[:5]))}
       </tbody>
     </table>
 
@@ -1104,11 +1107,11 @@ def render_html_report(data: dict[str, Any]) -> str:
         <div class="kpi-box-lbl">TLS 1.3 State</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val">Strict</div>
+        <div class="kpi-box-val">{summary.get('ssl_mode', 'N/A')}</div>
         <div class="kpi-box-lbl">SSL Mode</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #15803d;">Enabled</div>
+        <div class="kpi-box-val" style="color: #15803d;">{summary.get('automatic_https', 'N/A')}</div>
         <div class="kpi-box-lbl">Automatic HTTPS</div>
       </div>
     </div>

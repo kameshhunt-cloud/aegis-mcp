@@ -195,5 +195,206 @@ class TestCloudflareTools(unittest.TestCase):
             self.assertTrue(os.path.isfile(html_path))
 
 
+class TestCloudflareAnalyticsAndRenderer(unittest.TestCase):
+    def test_compute_aggregated_metrics_excludes_unknown_and_uses_adaptive_denominator(self) -> None:
+        from tools.cloudflare.analytics import _compute_aggregated_metrics
+
+        daily_groups = [
+            {
+                "dimensions": {"date": "2026-11-12"},
+                "sum": {
+                    "requests": 1000,
+                    "bytes": 2_000_000,
+                    "cachedBytes": 500_000,
+                    "cachedRequests": 100,
+                    "pageViews": 200,
+                    "threats": 50,
+                },
+                "uniq": {"uniques": 40},
+            }
+        ]
+        period_total = {
+            "sum": {
+                "requests": 1000,
+                "bytes": 2_000_000,
+                "cachedBytes": 500_000,
+                "cachedRequests": 100,
+                "pageViews": 200,
+                "threats": 50,
+            },
+            "uniq": {"uniques": 40},
+        }
+        # Adaptive dataset has 2000 sampled count (different from 1000 unsampled)
+        adaptive_data = {
+            "overviewTotals": [{"count": 2000, "sum": {"edgeResponseBytes": 2_000_000, "visits": 150}}],
+            "visitsDaily": [{"dimensions": {"date": "2026-11-12"}, "sum": {"visits": 150}}],
+            "quantiles": [{"quantiles": {"edgeTimeToFirstByteMsP95": 42, "originResponseDurationMsP95": 120}}],
+            "statusCodes": [
+                {"count": 100, "dimensions": {"edgeResponseStatus": 403}},
+                {"count": 20, "dimensions": {"edgeResponseStatus": 500}},
+            ],
+            "securityActions": [
+                {"count": 300, "dimensions": {"securityAction": "block"}},
+                {"count": 1500, "dimensions": {"securityAction": "unknown"}},
+                {"count": 150, "dimensions": {"securityAction": "log"}},
+                {"count": 50, "dimensions": {"securityAction": "skip"}},
+            ],
+            "securitySources": [
+                {"count": 300, "dimensions": {"securitySource": "firewallManaged"}},
+                {"count": 1500, "dimensions": {"securitySource": "unknown"}},
+            ],
+            "wafScoreClasses": [
+                {"count": 200, "dimensions": {"wafAttackScoreClass": "attack"}},
+                {"count": 1800, "dimensions": {"wafAttackScoreClass": "clean"}},
+            ],
+            "cacheBreakdown": [
+                {"count": 200, "dimensions": {"cacheStatus": "hit"}},
+                {"count": 1800, "dimensions": {"cacheStatus": "dynamic"}},
+            ],
+            "topCountries": [{"count": 1000, "dimensions": {"clientCountryName": "SG"}}],
+            "topHosts": [{"count": 1000, "dimensions": {"clientRequestHTTPHost": "example.com"}}],
+        }
+
+        res = _compute_aggregated_metrics(
+            zone_id="z1",
+            zone_name="example.com",
+            date_start="2026-11-12",
+            date_end="2026-11-12",
+            days=1,
+            daily_groups=daily_groups,
+            adaptive_data=adaptive_data,
+            dns_data={},
+            min_tls="1.2",
+            tls13="on",
+            certificates=[],
+            ssl_mode="Full",
+            automatic_https="Disabled",
+            period_total=period_total,
+            attack_types_ts=[
+                {"count": 300, "dimensions": {"date": "2026-11-12", "securitySource": "firewallManaged"}},
+                {"count": 1500, "dimensions": {"date": "2026-11-12", "securitySource": "unknown"}},
+            ],
+        )
+
+        s = res["summary"]
+        # Denominator for adaptive metrics must be adaptive_total (2000), not total_requests (1000)
+        self.assertEqual(s["adaptive_total"], 2000)
+        self.assertEqual(s["rate_4xx"], 5.0)
+        self.assertEqual(s["rate_5xx"], 1.0)
+        self.assertEqual(s["bot_traffic_pct"], 10.0)
+        self.assertEqual(s["waf_allowed_requests"], 1550)  # unknown (1500) + skip (50)
+        self.assertEqual(s["ssl_mode"], "Full")
+        self.assertEqual(s["automatic_https"], "Disabled")
+
+        # SI MB units (2,000,000 / 1000^2 = 2.0)
+        self.assertEqual(res["series"]["bytes_mb"], [2.0])
+        self.assertEqual(res["series"]["visits"], [150])
+
+        # 'unknown' security source must be excluded from breakdowns & series
+        attack_types = [a["type"] for a in res["breakdowns"]["top_attack_types"]]
+        self.assertEqual(attack_types, ["Cloudflare Managed Rulesets (CVE & OWASP)"])
+        self.assertNotIn("Threat Intel", res["series"]["attack_types_series"])
+
+    def test_compute_aggregated_metrics_no_synthetic_attack_fallback(self) -> None:
+        from tools.cloudflare.analytics import _compute_aggregated_metrics
+
+        res = _compute_aggregated_metrics(
+            zone_id="z1",
+            zone_name="example.com",
+            date_start="2026-11-12",
+            date_end="2026-11-12",
+            days=1,
+            daily_groups=[],
+            adaptive_data={"securityActions": [{"count": 100, "dimensions": {"securityAction": "block"}}]},
+            dns_data={},
+            min_tls="1.2",
+            tls13="on",
+            certificates=[],
+            period_total={"sum": {"requests": 1000, "bytes": 0, "cachedBytes": 0, "cachedRequests": 0, "pageViews": 0, "threats": 0}, "uniq": {"uniques": 0}},
+        )
+        self.assertEqual(res["breakdowns"]["top_attack_types"], [])
+
+    def test_renderer_uses_dynamic_ssl_and_adaptive_denominator(self) -> None:
+        from tools.cloudflare.renderer import render_html_report
+
+        data = {
+            "zone_id": "z1",
+            "zone_name": "example.com",
+            "date_start": "2026-11-12",
+            "date_end": "2026-11-12",
+            "days": 1,
+            "timezone": "SGT (UTC+8)",
+            "summary": {
+                "total_requests": 1000,
+                "adaptive_total": 2000,
+                "api_requests": 800,
+                "page_views": 200,
+                "total_visits": 150,
+                "distinct_visitors": 40,
+                "data_transfer_gb": 1.0,
+                "data_transfer_rounded": "1 GB",
+                "data_cached_gb": 0.2,
+                "data_cached_mb": 200,
+                "data_cached_str": "200 MB",
+                "percent_cached_bytes": 20.0,
+                "cache_hit_ratio": 10.0,
+                "cache_hit_ratio_eligible": 25.0,
+                "waf_blocked_requests": 300,
+                "waf_challenged_requests": 0,
+                "waf_allowed_requests": 1550,
+                "waf_logged_requests": 150,
+                "bot_traffic_pct": 10.0,
+                "rate_4xx": 5.0,
+                "rate_5xx": 1.0,
+                "p95_edge_ms": 42,
+                "p95_origin_ms": 120,
+                "total_dns_queries": 100,
+                "count_noerror": 90,
+                "count_nxdomain": 10,
+                "nxdomain_rate": 10.0,
+                "min_tls_version": "1.2",
+                "tls_1_3": "on",
+                "ssl_mode": "Flexible",
+                "automatic_https": "Disabled",
+                "certificates": [],
+            },
+            "series": {
+                "dates": ["2026-11-12"],
+                "requests": [1000],
+                "bytes_mb": [1000.0],
+                "cached_bytes_mb": [200.0],
+                "cache_pct": [10.0],
+                "uniques": [40],
+                "visits": [150],
+                "pageviews": [200],
+                "waf_actions_dates": [],
+                "waf_action_series": {},
+                "attack_types_dates": [],
+                "attack_types_series": {},
+                "bot_dates": [],
+                "bot_series": {},
+                "dns_codes_dates": [],
+                "dns_codes_series": {},
+                "dns_types_dates": [],
+                "dns_types_series": {},
+            },
+            "breakdowns": {
+                "top_countries": [{"country": "SG", "count": 1000}],
+                "top_hosts": [{"host": "example.com", "count": 1000}],
+                "top_attacked_paths": [],
+                "top_attacking_ips": [],
+                "top_attack_types": [],
+                "dns_by_type": [],
+                "dns_by_name": [],
+                "ssl_protocols": [],
+            },
+        }
+        html = render_html_report(data)
+        self.assertIn("Flexible", html)
+        self.assertIn("Disabled", html)
+        # 1000 / 2000 (adaptive_total) = 50.0%, not 100.0%
+        self.assertIn("50.0%", html)
+
+
 if __name__ == "__main__":
     unittest.main()

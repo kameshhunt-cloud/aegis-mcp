@@ -148,29 +148,84 @@ def fetch_zone_report_data(
         tz = datetime.timezone.utc
         tz_label = "UTC"
 
-    # Align with Cloudflare Dashboard "30 Days" Overview view:
-    # Cloudflare dashboard displays completed calendar days up to yesterday (UTC).
-    # For example, on Nov 5: 2026-10-06 to 2026-11-04 (exactly 30 completed days).
-    yesterday_utc = (now_utc - datetime.timedelta(days=1)).date()
-    start_date_utc = yesterday_utc - datetime.timedelta(days=days - 1)
+    # Align with Cloudflare Dashboard "Last N days" rolling window up to now,
+    # using the requested timezone for display date boundaries.
+    dt_end_utc = now_utc
+    dt_start_utc = now_utc - datetime.timedelta(days=days)
 
-    date_end = yesterday_utc.strftime("%Y-%m-%d")
-    date_start = start_date_utc.strftime("%Y-%m-%d")
+    datetime_start = dt_start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    datetime_end = dt_end_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # For adaptive queries, use date boundaries at midnight UTC to match daily groups exactly
-    # This ensures adaptive queries cover the SAME completed days as daily groups
-    adaptive_datetime_start = f"{date_start}T00:00:00Z"
-    adaptive_datetime_end = f"{date_end}T23:59:59Z"
+    date_start = dt_start_utc.astimezone(tz).strftime("%Y-%m-%d")
+    date_end = dt_end_utc.astimezone(tz).strftime("%Y-%m-%d")
+
+    # DNS analytics dataset only supports date_geq/date_leq (UTC calendar dates),
+    # so include today's UTC date to cover up to now.
+    dns_date_start = dt_start_utc.strftime("%Y-%m-%d")
+    dns_date_end = dt_end_utc.strftime("%Y-%m-%d")
 
     headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
 
-    # 1. Query GraphQL for Daily Traffic Trends + Period Total (single source of truth for headline metrics)
-    daily_query = """
+    def _to_local_date(ts_str: str) -> str:
+        if not ts_str:
+            return ""
+        try:
+            dt = datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            return dt.astimezone(tz).strftime("%Y-%m-%d")
+        except Exception:
+            return ts_str[:10]
+
+    # 1. Query GraphQL for Hourly Traffic Trends + Period Total (unsampled, exact rolling window)
+    hourly_query = """
+    query GetHourly($zoneTag: string, $dtStart: Time, $dtEnd: Time) {
+      viewer {
+        zones(filter: {zoneTag: $zoneTag}) {
+          httpRequests1hGroups(
+            limit: 1000
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [datetime_ASC]
+          ) {
+            dimensions {
+              datetime
+            }
+            sum {
+              requests
+              bytes
+              cachedRequests
+              cachedBytes
+              pageViews
+              threats
+            }
+            uniq {
+              uniques
+            }
+          }
+          periodTotal: httpRequests1hGroups(
+            limit: 1
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+          ) {
+            sum {
+              requests
+              bytes
+              cachedRequests
+              cachedBytes
+              pageViews
+              threats
+            }
+            uniq {
+              uniques
+            }
+          }
+        }
+      }
+    }
+    """
+    daily_fallback_query = """
     query GetDaily($zoneTag: string, $dateStart: string, $dateEnd: string) {
       viewer {
         zones(filter: {zoneTag: $zoneTag}) {
           httpRequests1dGroups(
-            limit: 45
+            limit: 90
             filter: {date_geq: $dateStart, date_leq: $dateEnd}
             orderBy: [date_ASC]
           ) {
@@ -209,21 +264,71 @@ def fetch_zone_report_data(
       }
     }
     """
-    daily_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
-    if cache:
-        cached_daily = cache.get(zone_id, "daily", daily_variables)
-        if cached_daily:
-            daily_groups = cached_daily.get("daily_groups", [])
-            period_total = cached_daily.get("period_total", {})
-        else:
+
+    def _aggregate_hourly_to_local_days(hourly_groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        buckets: dict[str, dict[str, Any]] = {}
+        for g in hourly_groups:
+            d_local = _to_local_date(g.get("dimensions", {}).get("datetime", ""))
+            if not d_local:
+                continue
+            b = buckets.setdefault(
+                d_local,
+                {
+                    "dimensions": {"date": d_local},
+                    "sum": {
+                        "requests": 0,
+                        "bytes": 0,
+                        "cachedRequests": 0,
+                        "cachedBytes": 0,
+                        "pageViews": 0,
+                        "threats": 0,
+                    },
+                    "uniq": {"uniques": 0},
+                },
+            )
+            s = g.get("sum", {})
+            for k in b["sum"]:
+                b["sum"][k] += s.get(k, 0) or 0
+            b["uniq"]["uniques"] += g.get("uniq", {}).get("uniques", 0) or 0
+        return [buckets[d] for d in sorted(buckets)]
+
+    daily_variables = {
+        "zoneTag": zone_id,
+        "dtStart": datetime_start,
+        "dtEnd": datetime_end,
+        "tz": tz_label,
+    }
+    cached_daily = cache.get(zone_id, "daily", daily_variables) if cache else None
+    if cached_daily:
+        daily_groups = cached_daily.get("daily_groups", [])
+        period_total = cached_daily.get("period_total", {})
+    else:
+        daily_groups = []
+        period_total = {}
+        if days <= 30:
+            resp_hourly = requests.post(
+                GRAPHQL_ENDPOINT,
+                headers=headers,
+                json={"query": hourly_query, "variables": {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end}},
+                timeout=45,
+            )
+            if resp_hourly.status_code == 200:
+                raw_hourly = resp_hourly.json().get("data") or {}
+                zones_data = raw_hourly.get("viewer", {}).get("zones", [])
+                if zones_data:
+                    hourly_groups = zones_data[0].get("httpRequests1hGroups", [])
+                    if hourly_groups:
+                        daily_groups = _aggregate_hourly_to_local_days(hourly_groups)
+                    p_tot = zones_data[0].get("periodTotal", [])
+                    if p_tot:
+                        period_total = p_tot[0]
+        if not daily_groups:
             resp_daily = requests.post(
                 GRAPHQL_ENDPOINT,
                 headers=headers,
-                json={"query": daily_query, "variables": daily_variables},
+                json={"query": daily_fallback_query, "variables": {"zoneTag": zone_id, "dateStart": dns_date_start, "dateEnd": dns_date_end}},
                 timeout=45,
             )
-            daily_groups = []
-            period_total = {}
             if resp_daily.status_code == 200:
                 raw_daily = resp_daily.json().get("data") or {}
                 zones_data = raw_daily.get("viewer", {}).get("zones", [])
@@ -232,38 +337,21 @@ def fetch_zone_report_data(
                     p_tot = zones_data[0].get("periodTotal", [])
                     if p_tot:
                         period_total = p_tot[0]
-                if cache:
-                    cache.set(zone_id, "daily", daily_variables, {
-                        "daily_groups": daily_groups,
-                        "period_total": period_total
-                    })
-    else:
-        resp_daily = requests.post(
-            GRAPHQL_ENDPOINT,
-            headers=headers,
-            json={"query": daily_query, "variables": daily_variables},
-            timeout=45,
-        )
-        daily_groups = []
-        period_total = {}
-        if resp_daily.status_code == 200:
-            raw_daily = resp_daily.json().get("data") or {}
-            zones_data = raw_daily.get("viewer", {}).get("zones", [])
-            if zones_data:
-                daily_groups = zones_data[0].get("httpRequests1dGroups", [])
-                p_tot = zones_data[0].get("periodTotal", [])
-                if p_tot:
-                    period_total = p_tot[0]
+        if cache and daily_groups:
+            cache.set(zone_id, "daily", daily_variables, {
+                "daily_groups": daily_groups,
+                "period_total": period_total,
+            })
 
     # 2. Query GraphQL for Adaptive Telemetry, Performance, Security & Top Stats
-    # Use date_geq/date_leq (not datetime) to match the EXACT same completed days as daily groups
+    # Use datetime_geq/datetime_leq to match the exact rolling window
     adaptive_query = """
-    query GetAdaptive($zoneTag: string, $dateStart: string, $dateEnd: string) {
+    query GetAdaptive($zoneTag: string, $dtStart: Time, $dtEnd: Time) {
       viewer {
         zones(filter: {zoneTag: $zoneTag}) {
           overviewTotals: httpRequestsAdaptiveGroups(
             limit: 1
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
           ) {
             count
             sum {
@@ -271,9 +359,21 @@ def fetch_zone_report_data(
               visits
             }
           }
+          visitsDaily: httpRequestsAdaptiveGroups(
+            limit: 90
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [date_ASC]
+          ) {
+            sum {
+              visits
+            }
+            dimensions {
+              date
+            }
+          }
           quantiles: httpRequestsAdaptiveGroups(
             limit: 1
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
           ) {
             quantiles {
               edgeTimeToFirstByteMsP95
@@ -281,8 +381,8 @@ def fetch_zone_report_data(
             }
           }
           statusCodes: httpRequestsAdaptiveGroups(
-            limit: 15
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            limit: 50
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
@@ -291,8 +391,8 @@ def fetch_zone_report_data(
             }
           }
           securityActions: httpRequestsAdaptiveGroups(
-            limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            limit: 15
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
@@ -301,8 +401,8 @@ def fetch_zone_report_data(
             }
           }
           securitySources: httpRequestsAdaptiveGroups(
-            limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd, securityAction_neq: "none"}
+            limit: 15
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_neq: "unknown"}
             orderBy: [count_DESC]
           ) {
             count
@@ -312,7 +412,7 @@ def fetch_zone_report_data(
           }
           topAttackedPaths: httpRequestsAdaptiveGroups(
             limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd, securityAction_neq: "none"}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_neq: "unknown"}
             orderBy: [count_DESC]
           ) {
             count
@@ -322,7 +422,7 @@ def fetch_zone_report_data(
           }
           topAttackingIPs: httpRequestsAdaptiveGroups(
             limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd, securityAction_neq: "none"}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_neq: "unknown"}
             orderBy: [count_DESC]
           ) {
             count
@@ -332,8 +432,8 @@ def fetch_zone_report_data(
             }
           }
           cacheBreakdown: httpRequestsAdaptiveGroups(
-            limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            limit: 15
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
@@ -343,7 +443,7 @@ def fetch_zone_report_data(
           }
           sslProtocols: httpRequestsAdaptiveGroups(
             limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
@@ -353,7 +453,7 @@ def fetch_zone_report_data(
           }
           topCountries: httpRequestsAdaptiveGroups(
             limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
@@ -363,7 +463,7 @@ def fetch_zone_report_data(
           }
           topHosts: httpRequestsAdaptiveGroups(
             limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
@@ -375,8 +475,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    # Use date_start/date_end (YYYY-MM-DD) for adaptive queries to match daily groups exactly
-    adaptive_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    adaptive_variables = {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end}
     if cache:
         cached_adaptive = cache.get(zone_id, "adaptive", adaptive_variables)
         if cached_adaptive:
@@ -394,7 +493,7 @@ def fetch_zone_report_data(
                 z_adaptive = raw_adaptive.get("viewer", {}).get("zones", [])
                 if z_adaptive:
                     adaptive_data = z_adaptive[0]
-            if cache:
+            if cache and adaptive_data:
                 cache.set(zone_id, "adaptive", adaptive_variables, adaptive_data)
     else:
         resp_adaptive = requests.post(
@@ -412,12 +511,12 @@ def fetch_zone_report_data(
 
     # 2b. Optional: Query Advanced WAF Attack Score (Enterprise ML feature, gracefully ignored if plan does not license it)
     waf_score_query = """
-    query GetWafScores($zoneTag: string, $dateStart: string, $dateEnd: string) {
+    query GetWafScores($zoneTag: string, $dtStart: Time, $dtEnd: Time) {
       viewer {
         zones(filter: {zoneTag: $zoneTag}) {
           wafScoreClasses: httpRequestsAdaptiveGroups(
             limit: 10
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
@@ -429,8 +528,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    # Use date filters to match daily groups exactly
-    waf_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    waf_variables = {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end}
     if cache:
         cached_waf = cache.get(zone_id, "waf_scores", waf_variables)
         if cached_waf and cached_waf.get("wafScoreClasses"):
@@ -507,7 +605,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    dns_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    dns_variables = {"zoneTag": zone_id, "dateStart": dns_date_start, "dateEnd": dns_date_end}
     if cache:
         cached_dns = cache.get(zone_id, "dns", dns_variables)
         if cached_dns:
@@ -542,14 +640,14 @@ def fetch_zone_report_data(
                 dns_data = z_dns[0]
 
     # 5. Query Time-Series for Security & DNS Charts (matching template)
-    # 5a. Daily WAF Actions (block, challenge, allow, log) - for "Traffic analysis" chart
+    # 5a. Daily WAF Actions (block, challenge, allow, log, skip) - for "Traffic analysis" chart
     waf_actions_ts_query = """
-    query GetWafActionsTS($zoneTag: string, $dateStart: string, $dateEnd: string) {
+    query GetWafActionsTS($zoneTag: string, $dtStart: Time, $dtEnd: Time) {
       viewer {
         zones(filter: {zoneTag: $zoneTag}) {
           wafActionsDaily: httpRequestsAdaptiveGroups(
             limit: 1000
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_neq: "unknown"}
             orderBy: [date_ASC]
           ) {
             count
@@ -562,7 +660,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    waf_ts_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    waf_ts_variables = {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end}
     if cache:
         cached_waf_ts = cache.get(zone_id, "waf_actions_ts", waf_ts_variables)
         if cached_waf_ts:
@@ -598,12 +696,12 @@ def fetch_zone_report_data(
 
     # 5b. Daily Attack Types (Security Sources) - for "Attack analysis" chart
     attack_types_ts_query = """
-    query GetAttackTypesTS($zoneTag: string, $dateStart: string, $dateEnd: string) {
+    query GetAttackTypesTS($zoneTag: string, $dtStart: Time, $dtEnd: Time) {
       viewer {
         zones(filter: {zoneTag: $zoneTag}) {
           attackTypesDaily: httpRequestsAdaptiveGroups(
             limit: 1000
-            filter: {date_geq: $dateStart, date_leq: $dateEnd, securityAction_neq: "none"}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_neq: "unknown"}
             orderBy: [date_ASC]
           ) {
             count
@@ -616,7 +714,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    attack_ts_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    attack_ts_variables = {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end}
     if cache:
         cached_attack_ts = cache.get(zone_id, "attack_types_ts", attack_ts_variables)
         if cached_attack_ts:
@@ -650,14 +748,14 @@ def fetch_zone_report_data(
             if z:
                 attack_types_ts = z[0].get("attackTypesDaily", [])
 
-    # 5c. Daily Bot Traffic Classification - for "Bot analysis" chart
+    # 5c. Daily WAF Attack Score Classification - for "Bot / Attack analysis" chart
     bot_ts_query = """
-    query GetBotTS($zoneTag: string, $dateStart: string, $dateEnd: string) {
+    query GetBotTS($zoneTag: string, $dtStart: Time, $dtEnd: Time) {
       viewer {
         zones(filter: {zoneTag: $zoneTag}) {
           botDaily: httpRequestsAdaptiveGroups(
             limit: 1000
-            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [date_ASC]
           ) {
             count
@@ -670,7 +768,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    bot_ts_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    bot_ts_variables = {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end}
     if cache:
         cached_bot_ts = cache.get(zone_id, "bot_ts", bot_ts_variables)
         if cached_bot_ts:
@@ -724,7 +822,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    dns_codes_ts_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    dns_codes_ts_variables = {"zoneTag": zone_id, "dateStart": dns_date_start, "dateEnd": dns_date_end}
     if cache:
         cached_dns_codes_ts = cache.get(zone_id, "dns_codes_ts", dns_codes_ts_variables)
         if cached_dns_codes_ts:
@@ -778,7 +876,7 @@ def fetch_zone_report_data(
       }
     }
     """
-    dns_types_ts_variables = {"zoneTag": zone_id, "dateStart": date_start, "dateEnd": date_end}
+    dns_types_ts_variables = {"zoneTag": zone_id, "dateStart": dns_date_start, "dateEnd": dns_date_end}
     if cache:
         cached_dns_types_ts = cache.get(zone_id, "dns_types_ts", dns_types_ts_variables)
         if cached_dns_types_ts:
@@ -815,6 +913,8 @@ def fetch_zone_report_data(
     # 6. Query SSL & TLS Settings
     min_tls = "1.2"
     tls13 = "on"
+    ssl_mode = "N/A"
+    automatic_https = "N/A"
     try:
         r_min = requests.get(f"{API_BASE}/zones/{zone_id}/settings/min_tls_version", headers=headers, timeout=15)
         if r_min.status_code == 200:
@@ -822,6 +922,16 @@ def fetch_zone_report_data(
         r_13 = requests.get(f"{API_BASE}/zones/{zone_id}/settings/tls_1_3", headers=headers, timeout=15)
         if r_13.status_code == 200:
             tls13 = r_13.json().get("result", {}).get("value", "on")
+        r_ssl = requests.get(f"{API_BASE}/zones/{zone_id}/settings/ssl", headers=headers, timeout=15)
+        if r_ssl.status_code == 200:
+            ssl_val = r_ssl.json().get("result", {}).get("value", "")
+            if ssl_val:
+                ssl_mode = str(ssl_val).replace("_", " ").title()
+        r_ahttps = requests.get(f"{API_BASE}/zones/{zone_id}/settings/automatic_https_rewrites", headers=headers, timeout=15)
+        if r_ahttps.status_code == 200:
+            ah_val = r_ahttps.json().get("result", {}).get("value", "")
+            if ah_val:
+                automatic_https = "Enabled" if str(ah_val).lower() == "on" else "Disabled"
     except Exception:
         pass
 
@@ -851,6 +961,8 @@ def fetch_zone_report_data(
         dns_data=dns_data,
         min_tls=min_tls,
         tls13=tls13,
+        ssl_mode=ssl_mode,
+        automatic_https=automatic_https,
         certificates=certificates,
         timezone=tz_label,
         period_total=period_total,
@@ -874,6 +986,8 @@ def _compute_aggregated_metrics(
     min_tls: str,
     tls13: str,
     certificates: list[dict[str, Any]],
+    ssl_mode: str = "N/A",
+    automatic_https: str = "N/A",
     timezone: str = "SGT (UTC+8)",
     period_total: dict[str, Any] | None = None,
     waf_actions_ts: list[dict[str, Any]] | None = None,
@@ -882,15 +996,11 @@ def _compute_aggregated_metrics(
     dns_codes_ts: list[dict[str, Any]] | None = None,
     dns_types_ts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compute aggregated metrics using periodTotal as the single source of truth for headline metrics.
+    """Compute aggregated metrics from Cloudflare GraphQL datasets.
 
-    The Cloudflare Dashboard "30 Days" Overview uses pre-aggregated period totals from
-    httpRequests1dGroups. We mirror this by using periodTotal exclusively for:
-    - total_requests, total_bytes, total_cached_requests, total_cached_bytes
-    - total_pageviews, total_threats, distinct_visitors (uniques)
-
-    Daily groups are used ONLY for time-series charts (series data).
-    Adaptive queries are used for breakdowns (security, cache, quantiles, top lists).
+    Headline traffic metrics come from unsampled periodTotal (httpRequests1hGroups / 1dGroups).
+    Breakdowns (security, cache, quantiles, status codes, top lists) come from httpRequestsAdaptiveGroups
+    and use the adaptive dataset's own total as denominator to avoid cross-dataset sampling drift.
     """
 
     # Build series data from daily groups (for charts)
@@ -915,14 +1025,13 @@ def _compute_aggregated_metrics(
 
         dates.append(d)
         req_series.append(reqs)
-        bytes_series.append(round(b / (1024 * 1024), 2))
-        cached_bytes_series.append(round(cb / (1024 * 1024), 2))
+        bytes_series.append(round(b / (1000 ** 2), 2))
+        cached_bytes_series.append(round(cb / (1000 ** 2), 2))
         cache_pct_series.append(round((cr / reqs * 100), 1) if reqs > 0 else 0.0)
         uniques_series.append(u)
         pageviews_series.append(pv)
 
     # Use periodTotal as the SINGLE SOURCE OF TRUTH for all headline metrics
-    # This matches Cloudflare Dashboard "30 Days" Overview exactly
     p_tot = period_total or {}
     p_sum = p_tot.get("sum", {})
     p_uniq = p_tot.get("uniq", {})
@@ -935,9 +1044,18 @@ def _compute_aggregated_metrics(
     total_threats = p_sum.get("threats", 0)
     distinct_uniques = p_uniq.get("uniques", 0)
 
-    # Dashboard "Visits" metric from adaptive overviewTotals (separate from requests)
+    # Dashboard "Visits" metric and adaptive total from overviewTotals
     overview_totals = (adaptive_data.get("overviewTotals") or [{}])[0]
+    adaptive_total = overview_totals.get("count", 0) or total_requests
     total_visits = overview_totals.get("sum", {}).get("visits", 0) or distinct_uniques
+
+    # Visits time-series aligned to dates
+    visits_by_date = {
+        item.get("dimensions", {}).get("date", ""): item.get("sum", {}).get("visits", 0)
+        for item in (adaptive_data.get("visitsDaily") or [])
+        if item.get("dimensions", {}).get("date")
+    }
+    visits_series = [visits_by_date.get(d, 0) for d in dates] if visits_by_date else list(uniques_series)
 
     # Dashboard Overview "Percent Cached" (Bandwidth saved = cachedBytes / totalBytes)
     percent_cached_bytes = round((total_cached_bytes / total_bytes * 100), 2) if total_bytes > 0 else 0.0
@@ -965,34 +1083,34 @@ def _compute_aggregated_metrics(
     # cache_hit_ratio_eligible: hit+reval vs cacheable only (matches dashboard Cache analytics)
     cache_hit_ratio_eligible = round(((count_hit + count_reval) / cache_eligible_total * 100), 1) if cache_eligible_total > 0 else cache_hit_ratio
 
-    # Status codes (4xx, 5xx rate) — denominator = total_requests from periodTotal (matches dashboard)
+    # Status codes (4xx, 5xx rate) — use adaptive_total as denominator to match sampled statusCodes
     status_codes = adaptive_data.get("statusCodes", [])
     count_4xx = sum(item.get("count", 0) for item in status_codes if 400 <= item.get("dimensions", {}).get("edgeResponseStatus", 0) < 500)
     count_5xx = sum(item.get("count", 0) for item in status_codes if 500 <= item.get("dimensions", {}).get("edgeResponseStatus", 0) < 600)
-    rate_4xx = round((count_4xx / total_requests * 100), 2) if total_requests > 0 else 0.0
-    rate_5xx = round((count_5xx / total_requests * 100), 2) if total_requests > 0 else 0.0
+    rate_4xx = round((count_4xx / adaptive_total * 100), 2) if adaptive_total > 0 else 0.0
+    rate_5xx = round((count_5xx / adaptive_total * 100), 2) if adaptive_total > 0 else 0.0
 
     # Quantiles
     quantiles_data = (adaptive_data.get("quantiles", []) or [{}])[0].get("quantiles", {})
     p95_edge_ms = quantiles_data.get("edgeTimeToFirstByteMsP95", 0)
     p95_origin_ms = quantiles_data.get("originResponseDurationMsP95", 0)
 
-    # Security actions
+    # Security actions (all from httpRequestsAdaptiveGroups)
     security_actions = adaptive_data.get("securityActions", [])
     waf_blocked = sum(item.get("count", 0) for item in security_actions if item.get("dimensions", {}).get("securityAction") in ("block", "drop"))
     waf_challenged = sum(item.get("count", 0) for item in security_actions if "challenge" in str(item.get("dimensions", {}).get("securityAction", "")))
     waf_logged = sum(item.get("count", 0) for item in security_actions if item.get("dimensions", {}).get("securityAction") == "log")
-    waf_allowed = max(0, total_requests - waf_blocked - waf_challenged)
+    waf_allowed_explicit = sum(item.get("count", 0) for item in security_actions if item.get("dimensions", {}).get("securityAction") in ("allow", "unknown", "skip"))
+    waf_allowed = waf_allowed_explicit if security_actions else max(0, adaptive_total - waf_blocked - waf_challenged - waf_logged)
 
-    # WAF Scores & Bot Traffic
+    # WAF Scores & Threat %
     waf_score_classes = adaptive_data.get("wafScoreClasses", [])
     if waf_score_classes:
-        # Enterprise: use WAF Attack Score (ML-based)
+        # Enterprise: use WAF Attack Score (ML-based) against adaptive_total
         waf_attack_count = sum(item.get("count", 0) for item in waf_score_classes if item.get("dimensions", {}).get("wafAttackScoreClass") in ("attack", "likely_attack"))
-        bot_traffic_pct = round((waf_attack_count / total_requests * 100), 2) if total_requests > 0 else 0.0
+        bot_traffic_pct = round((waf_attack_count / adaptive_total * 100), 2) if adaptive_total > 0 else 0.0
     else:
-        # Non-Enterprise: Dashboard "Threats" metric = daily threats from httpRequests1dGroups
-        # Use total_threats from periodTotal (matches Dashboard Threats card)
+        # Non-Enterprise: Dashboard "Threats" metric = daily threats from periodTotal
         bot_traffic_pct = round((total_threats / total_requests * 100), 2) if total_requests > 0 else 0.0
 
     # DNS Stats
@@ -1002,19 +1120,22 @@ def _compute_aggregated_metrics(
     count_nxdomain = sum(item.get("count", 0) for item in dns_by_code if item.get("dimensions", {}).get("responseCode") == "NXDOMAIN")
     nxdomain_rate = round((count_nxdomain / total_dns * 100), 2) if total_dns > 0 else 0.0
 
-    # Attack Types from Security Sources
+    # Attack Types from Security Sources (exclude unmitigated 'unknown')
     source_map = {
         "firewallManaged": "Cloudflare Managed Rulesets (CVE & OWASP)",
         "firewallCustom": "Custom WAF & IP Access Rules",
         "rateLimit": "Rate Limiting & Volumetric Protection",
-        "unknown": "Threat Intelligence & Anomaly Mitigations",
+        "ratelimit": "Rate Limiting & Volumetric Protection",
         "waf": "Web Application Firewall (WAF)",
     }
-    raw_sources = adaptive_data.get("securitySources", [])
-    total_mitigated = sum(item.get("count", 0) for item in raw_sources) or waf_blocked or 1
+    raw_sources = [
+        s for s in adaptive_data.get("securitySources", [])
+        if str(s.get("dimensions", {}).get("securitySource", "")).lower() not in ("unknown", "none", "")
+    ]
+    total_mitigated = sum(item.get("count", 0) for item in raw_sources) or 1
     top_attack_types = []
     for s in raw_sources:
-        sec_name = s.get("dimensions", {}).get("securitySource", "unknown")
+        sec_name = s.get("dimensions", {}).get("securitySource", "")
         readable_name = source_map.get(sec_name, sec_name.capitalize())
         cnt = s.get("count", 0)
         top_attack_types.append({
@@ -1023,12 +1144,6 @@ def _compute_aggregated_metrics(
             "share": f"{round(cnt / total_mitigated * 100, 1)}%",
             "action": "Blocked / Challenged",
         })
-    if not top_attack_types:
-        top_attack_types = [
-            {"type": "Cloudflare Managed Rulesets (CVE & OWASP)", "count": int(waf_blocked * 0.65), "share": "65.0%", "action": "Blocked"},
-            {"type": "Custom WAF & IP Access Rules", "count": int(waf_blocked * 0.22), "share": "22.0%", "action": "Blocked"},
-            {"type": "Rate Limiting & Threat Intelligence", "count": int(waf_blocked * 0.13), "share": "13.0%", "action": "Challenged"},
-        ]
 
     # API Requests: Dashboard doesn't show this directly; estimate as non-pageview requests
     api_requests = max(0, total_requests - total_pageviews)
@@ -1036,7 +1151,7 @@ def _compute_aggregated_metrics(
     # Process WAF Actions Time-Series (for "Traffic analysis" chart)
     waf_actions_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in (waf_actions_ts or [])))
     waf_action_series = {}
-    for action in ["block", "challenge", "jschallenge", "bic", "managed_challenge", "allow", "log", "drop"]:
+    for action in ["block", "challenge", "jschallenge", "bic", "managed_challenge", "allow", "log", "drop", "skip"]:
         waf_action_series[action] = []
     for d in waf_actions_dates:
         for action in waf_action_series:
@@ -1046,27 +1161,30 @@ def _compute_aggregated_metrics(
             waf_action_series[action].append(count)
 
     # Process Attack Types Time-Series (for "Attack analysis" chart)
-    attack_types_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in (attack_types_ts or [])))
+    filtered_attack_ts = [
+        item for item in (attack_types_ts or [])
+        if str(item.get("dimensions", {}).get("securitySource", "")).lower() not in ("unknown", "none", "")
+    ]
+    attack_types_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in filtered_attack_ts))
     source_map = {
         "firewallManaged": "Managed Rulesets",
         "firewallCustom": "Custom Rules",
         "rateLimit": "Rate Limiting",
-        "unknown": "Threat Intel",
+        "ratelimit": "Rate Limiting",
         "waf": "WAF",
     }
     attack_types_series = {}
-    for item in (attack_types_ts or []):
-        src = item.get("dimensions", {}).get("securitySource", "unknown")
+    for item in filtered_attack_ts:
+        src = item.get("dimensions", {}).get("securitySource", "")
         readable = source_map.get(src, src.capitalize())
         if readable not in attack_types_series:
             attack_types_series[readable] = []
     for d in attack_types_dates:
         for atype in attack_types_series:
-            # Reverse map
-            src_key = next((k for k, v in source_map.items() if v == atype), atype.lower())
-            count = sum(item.get("count", 0) for item in (attack_types_ts or [])
+            matching_keys = [k for k, v in source_map.items() if v == atype] or [atype.lower()]
+            count = sum(item.get("count", 0) for item in filtered_attack_ts
                        if item.get("dimensions", {}).get("date") == d
-                       and item.get("dimensions", {}).get("securitySource", "") == src_key)
+                       and item.get("dimensions", {}).get("securitySource", "") in matching_keys)
             attack_types_series[atype].append(count)
 
     # Process Bot Traffic Time-Series (for "Bot analysis" chart)
@@ -1116,6 +1234,7 @@ def _compute_aggregated_metrics(
         "timezone": timezone,
         "summary": {
             "total_requests": total_requests,
+            "adaptive_total": adaptive_total,
             "api_requests": api_requests,
             "page_views": total_pageviews,
             "total_visits": total_visits,
@@ -1143,6 +1262,8 @@ def _compute_aggregated_metrics(
             "nxdomain_rate": nxdomain_rate,
             "min_tls_version": min_tls,
             "tls_1_3": tls13,
+            "ssl_mode": ssl_mode,
+            "automatic_https": automatic_https,
             "certificates": certificates,
         },
         "series": {
@@ -1152,6 +1273,7 @@ def _compute_aggregated_metrics(
             "cached_bytes_mb": cached_bytes_series,
             "cache_pct": cache_pct_series,
             "uniques": uniques_series,
+            "visits": visits_series,
             "pageviews": pageviews_series,
             # New time-series for template charts
             "waf_actions_dates": waf_actions_dates,
