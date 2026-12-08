@@ -428,16 +428,34 @@ def fetch_zone_report_data(
               cacheStatus
             }
           }
-          trafficSplitDaily: httpRequestsAdaptiveGroups(
-            limit: 1000
+          mitigatedDaily: httpRequestsAdaptiveGroups(
+            limit: 45
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_in: ["block", "drop", "challenge", "jschallenge", "managed_challenge", "bic"]}
+            orderBy: [date_ASC]
+          ) {
+            count
+            dimensions {
+              date
+            }
+          }
+          originDaily: httpRequestsAdaptiveGroups(
+            limit: 45
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_notin: ["block", "drop", "challenge", "jschallenge", "managed_challenge", "bic"], originResponseStatus_neq: 0}
+            orderBy: [date_ASC]
+          ) {
+            count
+            dimensions {
+              date
+            }
+          }
+          adaptiveTotalDaily: httpRequestsAdaptiveGroups(
+            limit: 45
             filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [date_ASC]
           ) {
             count
             dimensions {
               date
-              securityAction
-              cacheStatus
             }
           }
           securityActions: httpRequestsAdaptiveGroups(
@@ -1424,32 +1442,32 @@ def _compute_aggregated_metrics(
         cache_status_series["Miss"].append(cb_map["miss"])
 
     # 3-way Security Traffic Analysis (Mitigated by Cloudflare, Served by Cloudflare, Served by origin)
-    mitigated_actions = {"block", "drop", "challenge", "jschallenge", "managed_challenge", "bic"}
-    cf_served_cache = {"hit", "revalidated", "stale"}
-    traffic_split_daily = adaptive_data.get("trafficSplitDaily", [])
-    traffic_split_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in traffic_split_daily if item.get("dimensions", {}).get("date")))
+    mitigated_by_date = {
+        item.get("dimensions", {}).get("date", ""): item.get("count", 0) or 0
+        for item in adaptive_data.get("mitigatedDaily", [])
+        if item.get("dimensions", {}).get("date")
+    }
+    origin_by_date = {
+        item.get("dimensions", {}).get("date", ""): item.get("count", 0) or 0
+        for item in adaptive_data.get("originDaily", [])
+        if item.get("dimensions", {}).get("date")
+    }
+    total_by_date = {
+        item.get("dimensions", {}).get("date", ""): item.get("count", 0) or 0
+        for item in adaptive_data.get("adaptiveTotalDaily", [])
+        if item.get("dimensions", {}).get("date")
+    }
+    traffic_split_dates = sorted(set(total_by_date) | set(mitigated_by_date) | set(origin_by_date))
     traffic_split_series: dict[str, list[int]] = {
         "Mitigated by Cloudflare": [],
         "Served by Cloudflare": [],
         "Served by origin": [],
     }
     for d in traffic_split_dates:
-        m_cnt = 0
-        cf_cnt = 0
-        orig_cnt = 0
-        for item in traffic_split_daily:
-            if item.get("dimensions", {}).get("date") != d:
-                continue
-            dims = item.get("dimensions", {})
-            act = str(dims.get("securityAction", "")).lower()
-            cst = str(dims.get("cacheStatus", "")).lower()
-            cnt = item.get("count", 0) or 0
-            if act in mitigated_actions:
-                m_cnt += cnt
-            elif cst in cf_served_cache:
-                cf_cnt += cnt
-            else:
-                orig_cnt += cnt
+        m_cnt = mitigated_by_date.get(d, 0)
+        orig_cnt = origin_by_date.get(d, 0)
+        tot_cnt = total_by_date.get(d, m_cnt + orig_cnt)
+        cf_cnt = max(0, tot_cnt - m_cnt - orig_cnt)
         traffic_split_series["Mitigated by Cloudflare"].append(m_cnt)
         traffic_split_series["Served by Cloudflare"].append(cf_cnt)
         traffic_split_series["Served by origin"].append(orig_cnt)

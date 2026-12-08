@@ -117,6 +117,29 @@ def _generate_sparkline(x_vals: list[str], y_vals: list[float | int], color: str
     return _fig_to_base64(fig)
 
 
+def _place_legend_above(ax: plt.Axes, labels: list[str]) -> None:
+    """Place legend cleanly above the plot axes so it never overlaps data peaks or bars."""
+    if not labels:
+        return
+    max_len = max(len(str(lbl)) for lbl in labels)
+    if max_len > 28:
+        ncol = 2
+    elif max_len > 18:
+        ncol = min(len(labels), 3)
+    else:
+        ncol = min(len(labels), 5)
+    ax.legend(
+        loc="lower left",
+        bbox_to_anchor=(0.0, 1.03),
+        borderaxespad=0.0,
+        frameon=False,
+        fontsize=7.5,
+        ncol=ncol,
+        columnspacing=1.2,
+        handlelength=1.4,
+    )
+
+
 def _generate_stacked_bar_chart(
     x_vals: list[str],
     series_dict: dict[str, list[float | int]],
@@ -162,7 +185,9 @@ def _generate_stacked_bar_chart(
     ax.set_xticks(ticks)
     ax.set_xticklabels(tick_labels, rotation=0, ha="center")
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda val, pos: _format_num(val)))
-    ax.legend(loc="upper left", fontsize=7.5, framealpha=0.92, ncol=min(len(active), 5))
+    ax.margins(y=0.08)
+    ax.set_ylim(bottom=0)
+    _place_legend_above(ax, [lbl for lbl, _ in active])
     return _fig_to_base64(fig)
 
 
@@ -282,10 +307,11 @@ def _generate_stacked_area_chart(
     ax.set_xticklabels(tick_labels, rotation=0, ha="center")
     ax.set_xlim(0, max(1, len(x_vals) - 1))
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda val, pos: _format_num(val)))
+    ax.margins(y=0.08)
+    ax.set_ylim(bottom=0)
 
-    # Legend
-    if labels:
-        ax.legend(loc="upper left", fontsize=7.5, framealpha=0.9, ncol=min(len(labels), 4))
+    # Legend placed above plot so it never overlaps data
+    _place_legend_above(ax, labels)
 
     return _fig_to_base64(fig)
 
@@ -333,9 +359,11 @@ def _generate_multi_line_chart(
     ax.set_xticklabels(tick_labels, rotation=0, ha="center")
     ax.set_xlim(0, max(1, len(x_vals) - 1))
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda val, pos: _format_num(val)))
+    ax.margins(y=0.08)
+    ax.set_ylim(bottom=0)
 
-    if series_dict:
-        ax.legend(loc="upper left", fontsize=7.5, framealpha=0.9, ncol=min(len(series_dict), 4))
+    active_labels = [lbl for lbl, vals in series_dict.items() if any(v > 0 for v in vals)]
+    _place_legend_above(ax, active_labels)
 
     return _fig_to_base64(fig)
 
