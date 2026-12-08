@@ -33,12 +33,19 @@ def _fig_to_base64(fig: plt.Figure) -> str:
 
 def _format_num(val: int | float) -> str:
     if val >= 1_000_000:
-        return f"{val / 1_000_000:.2f}M"
+        s = f"{val / 1_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{s}M"
     if val >= 1_000:
-        return f"{val / 1_000:.2f}k"
+        s = f"{val / 1_000:.2f}".rstrip("0").rstrip(".")
+        return f"{s}k"
     if isinstance(val, float):
-        return f"{val:.2f}"
+        return f"{val:.2f}".rstrip("0").rstrip(".") or "0"
     return str(val)
+
+
+def _format_cf_compact(val: int | float) -> str:
+    """Format number in Cloudflare Dashboard compact notation (e.g. 574.42k, 4.36k, 780)."""
+    return _format_num(val)
 
 
 def _format_exact(val: int | float) -> str:
@@ -108,6 +115,114 @@ def _generate_sparkline(x_vals: list[str], y_vals: list[float | int], color: str
     ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda val, pos: _format_num(val)))
 
     return _fig_to_base64(fig)
+
+
+def _generate_stacked_bar_chart(
+    x_vals: list[str],
+    series_dict: dict[str, list[float | int]],
+    title: str,
+    ylabel: str,
+    colors: list[str] | None = None,
+    xlabel: str = "Time (SGT)",
+) -> str:
+    """Generate stacked bar chart matching Cloudflare Dashboard views."""
+    if not series_dict or not x_vals:
+        return ""
+
+    active = [(lbl, vals) for lbl, vals in series_dict.items() if any(v > 0 for v in vals)]
+    if not active:
+        return ""
+
+    fig, ax = plt.subplots(figsize=(8.5, 2.6), dpi=160)
+    if colors is None:
+        colors = ["#3b82f6", "#ec4899", "#f59e0b", "#10b981", "#8b5cf6", "#64748b"]
+
+    indices = list(range(len(x_vals)))
+    bottom = [0.0] * len(x_vals)
+    for i, (label, vals) in enumerate(active):
+        color = colors[i % len(colors)]
+        total_lbl = _format_cf_compact(sum(vals))
+        ax.bar(indices, vals, bottom=bottom, color=color, width=0.68, label=f"{label}  {total_lbl}")
+        bottom = [b + v for b, v in zip(bottom, vals)]
+
+    ax.set_facecolor("#ffffff")
+    fig.patch.set_facecolor("#ffffff")
+    for spine in ax.spines.values():
+        spine.set_color("#cbd5e1")
+        spine.set_linewidth(0.7)
+
+    ax.grid(True, axis="y", linestyle="--", alpha=0.4, color="#e2e8f0")
+    ax.tick_params(colors="#475569", labelsize=8, length=3)
+    ax.set_ylabel(ylabel, fontsize=8, color="#475569", fontweight="500")
+    if xlabel:
+        ax.set_xlabel(xlabel, fontsize=7.5, color="#64748b", labelpad=3)
+
+    ticks = _get_clean_ticks(len(x_vals), max_ticks=8)
+    tick_labels = [_format_date_label(x_vals[i], short=False) for i in ticks]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(tick_labels, rotation=0, ha="center")
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda val, pos: _format_num(val)))
+    ax.legend(loc="upper left", fontsize=7.5, framealpha=0.92, ncol=min(len(active), 5))
+    return _fig_to_base64(fig)
+
+
+def _render_distribution_bar(items: list[tuple[str, int | float, str]]) -> str:
+    """Render a Cloudflare-style horizontal distribution bar with legend."""
+    total = sum(v for _, v, _ in items)
+    if total <= 0:
+        return ""
+    segments = "".join(
+        f'<div style="width:{v / total * 100:.2f}%;background:{color};height:100%;" title="{lbl}: {_format_cf_compact(v)}"></div>'
+        for lbl, v, color in items if v > 0
+    )
+    legend = "".join(
+        f'<span style="display:inline-flex;align-items:center;gap:4px;margin-right:12px;font-size:9px;color:#334155;">'
+        f'<span style="width:7px;height:7px;border-radius:50%;background:{color};display:inline-block;"></span>'
+        f'{lbl}: <b>{_format_cf_compact(v)}</b></span>'
+        for lbl, v, color in items if v > 0
+    )
+    return (
+        f'<div style="margin:6px 0 10px 0;">'
+        f'<div style="display:flex;height:10px;border-radius:4px;overflow:hidden;background:#f1f5f9;">{segments}</div>'
+        f'<div style="margin-top:5px;flex-wrap:wrap;display:flex;">{legend}</div>'
+        f'</div>'
+    )
+
+
+def _render_proportion_table(
+    rows: list[dict[str, Any]],
+    name_key: str,
+    count_key: str = "count",
+    name_header: str = "Name",
+    max_rows: int = 20,
+) -> str:
+    """Render Cloudflare-style ranked table with horizontal proportion bar and compact value."""
+    subset = rows[:max_rows]
+    if not subset:
+        return '<div style="font-size:10px;color:#64748b;padding:8px 0;">No data recorded in this period.</div>'
+    max_val = max((r.get(count_key, 0) or 0) for r in subset) or 1
+    body = ""
+    for r in subset:
+        name = str(r.get(name_key, "Unknown"))
+        if len(name) > 58:
+            name = name[:55] + "..."
+        cnt = r.get(count_key, 0) or 0
+        pct = min(100.0, (cnt / max_val) * 100.0)
+        body += (
+            f"<tr>"
+            f"<td style='width:58%;word-break:break-all;'>{name}</td>"
+            f"<td style='width:28%;'>"
+            f"<div style='background:#e2e8f0;height:6px;border-radius:3px;overflow:hidden;'>"
+            f"<div style='background:#2563eb;height:100%;width:{pct:.1f}%;'></div>"
+            f"</div></td>"
+            f"<td style='width:14%;text-align:right;font-weight:600;'>{_format_cf_compact(cnt)}</td>"
+            f"</tr>"
+        )
+    return (
+        f'<table class="data-table">'
+        f'<thead><tr><th>{name_header}</th><th>Proportion</th><th style="text-align:right;">Value</th></tr></thead>'
+        f'<tbody>{body}</tbody></table>'
+    )
 
 
 def _generate_stacked_area_chart(
@@ -291,11 +406,42 @@ def render_html_report(data: dict[str, Any]) -> str:
 
     chart_requests_large = _generate_timeseries_chart(dates, series.get("requests", []), "Requests over time", "Requests", "#2563eb", xlabel=chart_xlabel)
 
-    # === New Template Charts ===
-    # WAF Actions stacked area (Traffic analysis - Page 5)
+    # === Reference Report Charts ===
+    # Top 5 Request Paths multi-line (HTTP Traffic - Page 4)
+    chart_top_paths = _generate_multi_line_chart(
+        series.get("top_paths_dates", dates),
+        series.get("top_paths_series", {}),
+        "Requests over time (Top 5 Paths)",
+        "Requests",
+        colors=["#2563eb", "#0f766e", "#dc2626", "#7c3aed", "#059669"],
+        xlabel=chart_xlabel,
+    )
+
+    # Top 5 Hostnames multi-line (HTTP Traffic - Page 5)
+    chart_top_hosts = _generate_multi_line_chart(
+        series.get("top_hosts_dates", dates),
+        series.get("top_hosts_series", {}),
+        "Requests over time (Top 5 Hostnames)",
+        "Requests",
+        colors=["#f59e0b", "#0f766e", "#eab308", "#3b82f6", "#ef4444"],
+        xlabel=chart_xlabel,
+    )
+
+    # 3-way Security Traffic Split (Mitigated by Cloudflare, Served by Cloudflare, Served by origin)
+    ts_dates = series.get("traffic_split_dates", dates)
+    ts_series = series.get("traffic_split_series", {})
+    chart_traffic_split = _generate_stacked_area_chart(
+        ts_dates,
+        ts_series,
+        "Requests Mitigated and Served by Cloudflare",
+        "Requests",
+        colors=["#dc2626", "#f59e0b", "#2563eb"],
+        xlabel=chart_xlabel,
+    )
+
+    # WAF Actions stacked area
     waf_dates = series.get("waf_actions_dates", dates)
     waf_series = series.get("waf_action_series", {})
-    # Combine similar actions for cleaner chart
     waf_combined = {}
     if waf_series:
         waf_combined["Blocked"] = [sum(x) for x in zip(
@@ -316,57 +462,164 @@ def render_html_report(data: dict[str, Any]) -> str:
     chart_waf_actions = _generate_stacked_area_chart(waf_dates, waf_combined, "WAF Actions Over Time", "Requests",
                                                      colors=["#dc2626", "#f59e0b", "#10b981", "#3b82f6"], xlabel=chart_xlabel)
 
-    # Attack Types stacked area (Attack analysis - Page 5)
-    attack_dates = series.get("attack_types_dates", dates)
-    attack_series = series.get("attack_types_series", {})
-    chart_attack_types = _generate_stacked_area_chart(attack_dates, attack_series, "Attack Types Over Time", "Mitigated Events",
-                                                       colors=["#dc2626", "#f59e0b", "#8b5cf6", "#ec4899", "#64748b"], xlabel=chart_xlabel)
-
-    # Bot Traffic stacked area (Bot analysis - Page 6)
+    # WAF Attack Score stacked bar (Page 8 - Top Attack Types)
     bot_dates = series.get("bot_dates", dates)
     bot_series = series.get("bot_series", {})
-    bot_combined = {}
-    if bot_series:
-        bot_combined["Attack"] = bot_series.get("attack", [0]*len(bot_dates))
-        bot_combined["Likely Attack"] = bot_series.get("likely_attack", [0]*len(bot_dates))
-        bot_combined["Likely Clean"] = bot_series.get("likely_clean", [0]*len(bot_dates))
-        bot_combined["Clean"] = bot_series.get("clean", [0]*len(bot_dates))
-        bot_combined["Unknown"] = bot_series.get("unknown", [0]*len(bot_dates))
-    chart_bot_traffic = _generate_stacked_area_chart(bot_dates, bot_combined, "Bot Traffic Classification Over Time", "Requests",
-                                                      colors=["#dc2626", "#ef4444", "#f59e0b", "#10b981", "#64748b"], xlabel=chart_xlabel)
+    waf_score_bar_dict = {
+        "Not an exploit": bot_series.get("clean", []),
+        "Exploit": bot_series.get("attack", []),
+        "Unlikely an exploit": bot_series.get("likely_clean", []),
+        "Likely an exploit": bot_series.get("likely_attack", []),
+    }
+    chart_waf_attack_score = _generate_stacked_bar_chart(
+        bot_dates,
+        waf_score_bar_dict,
+        "WAF Attack Score Over Time",
+        "Requests",
+        colors=["#ec4899", "#3b82f6", "#10b981", "#f59e0b"],
+        xlabel=chart_xlabel,
+    )
+    waf_score_dist_bar = _render_distribution_bar([
+        ("Exploit", sum(bot_series.get("attack", [])), "#3b82f6"),
+        ("Not an exploit", sum(bot_series.get("clean", [])), "#ec4899"),
+        ("Likely an exploit", sum(bot_series.get("likely_attack", [])), "#f59e0b"),
+        ("Unlikely an exploit", sum(bot_series.get("likely_clean", [])), "#10b981"),
+    ])
 
-    # DNS Response Codes multi-line (NOERROR, NXDOMAIN - Page 7)
+    # Bot Management stacked bar (Page 9 - Bot Analysis; falls back to WAF Attack Score if unavailable)
+    bm_dates = series.get("bm_dates", [])
+    bm_series = series.get("bm_series", {})
+    if bm_dates and any(any(v > 0 for v in vals) for vals in bm_series.values()):
+        chart_bot_traffic = _generate_stacked_bar_chart(
+            bm_dates,
+            bm_series,
+            "Number of requests made by bots and humans",
+            "Requests",
+            colors=["#f59e0b", "#ec4899", "#8b5cf6", "#3b82f6"],
+            xlabel=chart_xlabel,
+        )
+    else:
+        chart_bot_traffic = chart_waf_attack_score
+
+    bot_sources_list = breakdowns.get("bot_sources", [])
+    bot_src_colors = ["#ec4899", "#f59e0b", "#10b981", "#8b5cf6", "#3b82f6"]
+    bot_src_bar = _render_distribution_bar([
+        (b["source"], b["count"], bot_src_colors[i % len(bot_src_colors)])
+        for i, b in enumerate(bot_sources_list[:5])
+    ])
+
+    # Edge TTFB Percentiles multi-line (p50, p95, p99)
+    ttfb_dates = series.get("ttfb_dates", dates)
+    ttfb_dict = {}
+    if any(series.get("ttfb_p50", [])):
+        ttfb_dict[f"p50 ({summary.get('p50_edge_ms', 0)} ms)"] = series.get("ttfb_p50", [])
+    if any(series.get("ttfb_p95", [])):
+        ttfb_dict[f"p95 ({summary.get('p95_edge_ms', 0)} ms)"] = series.get("ttfb_p95", [])
+    if any(series.get("ttfb_p99", [])):
+        ttfb_dict[f"p99 ({summary.get('p99_edge_ms', 0)} ms)"] = series.get("ttfb_p99", [])
+    chart_ttfb = _generate_multi_line_chart(
+        ttfb_dates,
+        ttfb_dict,
+        "Edge TTFB percentiles",
+        "Latency (ms)",
+        colors=["#3b82f6", "#f59e0b", "#ec4899"],
+        xlabel=chart_xlabel,
+    )
+
+    # Requests by Status Code stacked bar (1xx, 2xx, 3xx, 4xx, 5xx)
+    chart_status_codes = _generate_stacked_bar_chart(
+        series.get("status_dates", dates),
+        series.get("status_class_series", {}),
+        "Requests by status code",
+        "Requests",
+        colors=["#3b82f6", "#f59e0b", "#ec4899", "#8b5cf6", "#10b981"],
+        xlabel=chart_xlabel,
+    )
+
+    # Requests by Cache Status stacked bar (None, Dynamic, Hit, Revalidated, Miss)
+    chart_cache_status = _generate_stacked_bar_chart(
+        series.get("cache_dates", dates),
+        series.get("cache_status_series", {}),
+        "Requests by cache status",
+        "Requests",
+        colors=["#10b981", "#3b82f6", "#ec4899", "#f59e0b", "#8b5cf6"],
+        xlabel=chart_xlabel,
+    )
+
+    # DNS Queries Total line chart & NOERROR/NXDOMAIN stacked bar
+    chart_dns_total = _generate_timeseries_chart(
+        series.get("dns_total_dates", dates),
+        series.get("dns_total_series", []),
+        "DNS queries over time",
+        "Queries",
+        "#2563eb",
+        xlabel=chart_xlabel,
+    )
+
     dns_codes_dates = series.get("dns_codes_dates", dates)
     dns_codes_series = series.get("dns_codes_series", {})
-    # Filter to main codes
     dns_main_codes = {k: v for k, v in dns_codes_series.items() if k in ["NOERROR", "NXDOMAIN", "SERVFAIL", "REFUSED", "FORMERR"]}
-    chart_dns_codes = _generate_multi_line_chart(dns_codes_dates, dns_main_codes, "DNS Response Codes Over Time", "Queries",
-                                                  colors=["#10b981", "#dc2626", "#f59e0b", "#3b82f6", "#8b5cf6"], xlabel=chart_xlabel)
+    chart_dns_codes_bar = _generate_stacked_bar_chart(
+        dns_codes_dates,
+        dns_main_codes,
+        "Queries by response code",
+        "Queries",
+        colors=["#3b82f6", "#f59e0b", "#dc2626", "#8b5cf6", "#64748b"],
+        xlabel=chart_xlabel,
+    )
 
-    # Separate NOERROR chart (highlighted)
-    if "NOERROR" in dns_codes_series:
-        noerror_series = {"NOERROR": dns_codes_series["NOERROR"]}
-        chart_dns_noerror = _generate_multi_line_chart(dns_codes_dates, noerror_series, "DNS Queries by Response Code — NOERROR", "Queries",
-                                                        colors=["#10b981"], xlabel=chart_xlabel)
-    else:
-        chart_dns_noerror = ""
+    # Top 5 DNS Query Names multi-line (Page 12)
+    chart_dns_top_names = _generate_multi_line_chart(
+        series.get("dns_top_names_dates", dates),
+        series.get("dns_top_names_series", {}),
+        "DNS Query Overview (Top 5 Names)",
+        "Queries",
+        colors=["#2563eb", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6"],
+        xlabel=chart_xlabel,
+    )
 
-    # Separate NXDOMAIN chart (highlighted)
-    if "NXDOMAIN" in dns_codes_series:
-        nxdomain_series = {"NXDOMAIN": dns_codes_series["NXDOMAIN"]}
-        chart_dns_nxdomain = _generate_multi_line_chart(dns_codes_dates, nxdomain_series, "DNS Queries by Response Code — NXDOMAIN", "Queries",
-                                                         colors=["#dc2626"], xlabel=chart_xlabel)
-    else:
-        chart_dns_nxdomain = ""
+    # Traffic Served Over TLS horizontal distribution bar
+    ssl_protos = breakdowns.get("ssl_protocols", [])
+    ssl_proto_colors = {"TLSv1.3": "#3b82f6", "TLSv1.2": "#ec4899", "none": "#94a3b8", "TLSv1.1": "#f59e0b", "TLSv1": "#dc2626"}
+    ssl_bar_html = _render_distribution_bar([
+        (
+            "None (not secure)" if str(p.get("protocol", "")).lower() in ("none", "unknown", "") else str(p.get("protocol")),
+            p.get("count", 0),
+            ssl_proto_colors.get(str(p.get("protocol", "")), "#64748b"),
+        )
+        for p in ssl_protos
+    ])
 
-    # DNS Record Types multi-line (Page 8)
-    dns_types_dates = series.get("dns_types_dates", dates)
-    dns_types_series = series.get("dns_types_series", {})
-    # Top 6 record types
-    top_types = sorted(dns_types_series.items(), key=lambda x: sum(x[1]), reverse=True)[:6]
-    dns_top_types = {k: v for k, v in top_types}
-    chart_dns_types = _generate_multi_line_chart(dns_types_dates, dns_top_types, "DNS Record Types Over Time", "Queries",
-                                                  colors=["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#dc2626"], xlabel=chart_xlabel)
+    # Corporate report metadata & helpers
+    report_month_yr = datetime.now().strftime("%b-%Y")
+    report_date_str = datetime.now().strftime("%b-%d-%Y")
+    client_label = zone_name.split(".")[0].capitalize() if zone_name else "Client"
+    total_pages = 12
+
+    def _page_header(right_label: str = "") -> str:
+        return f"""<div class="header">
+      <div class="logo-container">
+        <div class="logo-icon">SG</div>
+        <div class="logo-text">
+          <span class="logo-title">SGeBIZ</span>
+          <span class="logo-subtitle">EMPOWER BUSINESSES GLOBALLY</span>
+        </div>
+      </div>
+      <div style="font-size: 11px; font-weight: 700; color: #1e293b;">{client_label} CloudFlare Report {report_month_yr}</div>
+      <div style="font-size: 10px; font-weight: 700; color: #0284c7; text-align: right;">LogusIMS<br><span style="font-weight:400;color:#64748b;">{right_label}</span></div>
+    </div>"""
+
+    def _page_footer(page_num: int) -> str:
+        return f"""<div class="footer">
+      <span>{zone_name} · {data['date_start']} to {data['date_end']} ({tz_label})</span>
+      <span>Page {page_num} of {total_pages}</span>
+    </div>"""
+
+    # Overview rounded Data Cached matching reference ("1 GB" when >= 1 GB)
+    data_cached_gb_raw = summary.get("data_cached_gb", 0)
+    data_cached_overview = (
+        f"{int(round(data_cached_gb_raw))} GB" if data_cached_gb_raw >= 1.0 else summary.get("data_cached_str", "0 MB")
+    )
 
     # HTML / CSS Template
     html = f"""<!DOCTYPE html>
@@ -618,40 +871,105 @@ def render_html_report(data: dict[str, Any]) -> str:
       font-size: 9.5px;
       color: #94a3b8;
     }}
+    .section-banner {{
+      background: #2589e6;
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 7px 12px;
+      border-radius: 3px;
+      margin: 6px 0 12px 0;
+    }}
+    .cover-box {{
+      border-top: 2px solid #0f172a;
+      border-bottom: 2px solid #0f172a;
+      padding: 28px 0;
+      margin: 90px 0 60px 0;
+      text-align: center;
+    }}
+    .cover-meta {{
+      width: 280px;
+      margin: 0 auto;
+      font-size: 11.5px;
+      line-height: 1.9;
+      color: #1e293b;
+    }}
+    .cover-meta td:first-child {{
+      font-weight: 700;
+      text-align: right;
+      padding-right: 14px;
+      width: 120px;
+    }}
+    .toc-row {{
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      padding: 5px 0;
+      border-bottom: 1px dotted #cbd5e1;
+      font-weight: 600;
+      color: #1e293b;
+    }}
   </style>
 </head>
 <body>
 
-  <!-- ==================== PAGE 1 ==================== -->
+  <!-- ==================== PAGE 1: COVER PAGE ==================== -->
   <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b; text-align: right;">
-        <b>Period:</b> {data['date_start']} to {data['date_end']} ({tz_label})<br>
-        <b>Zone:</b> {zone_name}
-      </div>
+    {_page_header()}
+    <div class="cover-box">
+      <div style="font-size: 24px; font-weight: 800; color: #0f172a; margin-bottom: 10px;">{client_label} CloudFlare Report</div>
+      <div style="font-size: 20px; font-weight: 700; color: #1e293b;">{report_month_yr}</div>
     </div>
+    <table class="cover-meta">
+      <tr><td>Prepared By:</td><td>Aegis MCP Automation</td></tr>
+      <tr><td>Version:</td><td>1.0</td></tr>
+      <tr><td>Date Created:</td><td>{report_date_str}</td></tr>
+      <tr><td>Last Updated:</td><td>{report_date_str}</td></tr>
+      <tr><td>Client/Project:</td><td>{client_label} ({zone_name})</td></tr>
+      <tr><td>Reporting Period:</td><td>{data['date_start']} to {data['date_end']} ({tz_label})</td></tr>
+    </table>
+    {_page_footer(1)}
+  </div>
 
-    <div class="report-title">Cloudflare Overview on {datetime.now().strftime("%B %Y")}</div>
+  <!-- ==================== PAGE 2: REVISION HISTORY & TOC ==================== -->
+  <div class="page">
+    {_page_header()}
+    <div class="section-title" style="text-align: center; margin-top: 10px;">REVISION HISTORY</div>
+    <table class="data-table" style="margin-bottom: 24px;">
+      <thead>
+        <tr><th>Version</th><th>Author Name</th><th>Reviewer</th><th>Change Description</th><th>Date</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>0.1</td><td>Aegis MCP</td><td>-</td><td>Draft created from Cloudflare GraphQL &amp; REST APIs</td><td>{report_date_str}</td></tr>
+        <tr><td>1.0</td><td>Aegis MCP</td><td>Automated</td><td>Baseline version ({data['days']} days, {tz_label})</td><td>{report_date_str}</td></tr>
+      </tbody>
+    </table>
 
-    <div style="margin-bottom: 16px;">
-      <h3 style="margin: 0; font-size: 16px; color: #0f172a;">Overview: {zone_name}</h3>
-      <p style="margin: 3px 0 0 0; font-size: 11px; color: #64748b;">
-        Production Cloudflare traffic, security posture, and network telemetry analytics.
-      </p>
+    <div class="section-title" style="text-align: center; margin-top: 14px; margin-bottom: 12px;">TABLE OF CONTENTS</div>
+    <div style="padding: 0 8px;">
+      <div class="toc-row"><span>1. Overview Dashboard &#8211; {zone_name}</span><span>3</span></div>
+      <div class="toc-row"><span>2. HTTP Traffic &#8211; Requests &amp; Visits</span><span>4</span></div>
+      <div class="toc-row"><span>3. HTTP Traffic &#8211; Bandwidth &amp; Data Transfer</span><span>5</span></div>
+      <div class="toc-row"><span>4. HTTP Traffic &#8211; API Requests &amp; Hostnames</span><span>5</span></div>
+      <div class="toc-row"><span>5. Security Analytics &amp; WAF Protection</span><span>6</span></div>
+      <div class="toc-row"><span>6. Threats, Geolocation &amp; Performance</span><span>9</span></div>
+      <div class="toc-row"><span>7. DNS Queries Analytics</span><span>11</span></div>
+      <div class="toc-row"><span>8. DNS Records &amp; SSL/TLS Posture</span><span>12</span></div>
     </div>
+    {_page_footer(2)}
+  </div>
+
+  <!-- ==================== PAGE 3: OVERVIEW DASHBOARD ==================== -->
+  <div class="page">
+    {_page_header()}
+    <div class="report-title" style="text-decoration: underline; margin-bottom: 10px;">Cloudflare Overview: {report_month_yr}</div>
+    <div class="section-banner">Overview Dashboard &#8211; {zone_name}</div>
 
     <div class="metric-card">
       <div class="metric-meta">
         <div class="metric-label">Unique Visitors</div>
-        <div class="metric-val">{_format_num(summary.get('distinct_visitors', summary['total_visits']))}</div>
-        <div style="font-size:9.5px;color:#475569;margin-top:2px;font-weight:600;">{_format_exact(summary.get('distinct_visitors', summary['total_visits']))} distinct</div>
+        <div class="metric-val">{_format_cf_compact(summary.get('distinct_visitors', summary['total_visits']))}</div>
+        <div style="font-size:9px;color:#64748b;margin-top:2px;">{_format_exact(summary.get('distinct_visitors', summary['total_visits']))} distinct (30d HLL)</div>
       </div>
       <div class="metric-chart"><img src="{chart_uniques}" alt="Unique Visitors"></div>
     </div>
@@ -659,8 +977,8 @@ def render_html_report(data: dict[str, Any]) -> str:
     <div class="metric-card">
       <div class="metric-meta">
         <div class="metric-label">Total Requests</div>
-        <div class="metric-val">{_format_num(summary['total_requests'])}</div>
-        <div style="font-size:9.5px;color:#475569;margin-top:2px;font-weight:600;">{_format_exact(summary['total_requests'])} requests</div>
+        <div class="metric-val">{_format_cf_compact(summary['total_requests'])}</div>
+        <div style="font-size:9px;color:#64748b;margin-top:2px;">{_format_exact(summary['total_requests'])} requests</div>
       </div>
       <div class="metric-chart"><img src="{chart_requests}" alt="Total Requests"></div>
     </div>
@@ -669,8 +987,7 @@ def render_html_report(data: dict[str, Any]) -> str:
       <div class="metric-meta">
         <div class="metric-label">Percent Cached</div>
         <div class="metric-val">{summary.get('percent_cached_bytes', summary['cache_hit_ratio'])}%</div>
-        <div style="font-size:9px;color:#6b7280;margin-top:2px;">bandwidth saved ({summary.get('data_cached_str', '902 MB')} of {summary.get('data_transfer_gb', 4.65)} GB)</div>
-        <div style="font-size:9px;color:#9ca3af;margin-top:1px;">cacheable reqs: {summary.get('cache_hit_ratio_eligible', 37.8)}%</div>
+        <div style="font-size:9px;color:#64748b;margin-top:2px;">bandwidth saved</div>
       </div>
       <div class="metric-chart"><img src="{chart_cache_pct}" alt="Percent Cached"></div>
     </div>
@@ -679,7 +996,7 @@ def render_html_report(data: dict[str, Any]) -> str:
       <div class="metric-meta">
         <div class="metric-label">Total Data Served</div>
         <div class="metric-val">{summary.get('data_transfer_rounded', f"{summary['data_transfer_gb']} GB")}</div>
-        <div style="font-size:9.5px;color:#475569;margin-top:2px;font-weight:600;">{summary['data_transfer_gb']} GB exact</div>
+        <div style="font-size:9px;color:#64748b;margin-top:2px;">{summary['data_transfer_gb']} GB exact</div>
       </div>
       <div class="metric-chart"><img src="{chart_bytes}" alt="Total Data Served"></div>
     </div>
@@ -687,424 +1004,234 @@ def render_html_report(data: dict[str, Any]) -> str:
     <div class="metric-card">
       <div class="metric-meta">
         <div class="metric-label">Data Cached</div>
-        <div class="metric-val">{summary.get('data_cached_str', f"{summary['data_cached_gb']} GB")}</div>
-        <div style="font-size:9.5px;color:#475569;margin-top:2px;font-weight:600;">bandwidth saved ({summary.get('percent_cached_bytes', 19.38)}%)</div>
+        <div class="metric-val">{data_cached_overview}</div>
+        <div style="font-size:9px;color:#64748b;margin-top:2px;">{summary.get('data_cached_str', '')} exact</div>
       </div>
       <div class="metric-chart"><img src="{chart_cached_bytes}" alt="Data Cached"></div>
     </div>
 
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 1 of 8</span>
-    </div>
+    {_page_footer(3)}
   </div>
 
-  <!-- ==================== PAGE 2 ==================== -->
+  <!-- ==================== PAGE 4: HTTP TRAFFIC - REQUESTS & PATHS ==================== -->
   <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b;">Analytics Overview ({tz_label})</div>
-    </div>
+    {_page_header()}
+    <div class="section-banner">HTTP Traffic &#8211; Requests &amp; Visits</div>
 
-    <div class="toc">
-      <div style="font-size: 12px; font-weight: 700; margin-bottom: 6px;">Analytics Index</div>
-      <ol>
-        <li>HTTP Traffic
-          <ol type="a">
-            <li>Requests (Total: {_format_exact(summary['total_requests'])} | {_format_num(summary['total_requests'])})</li>
-            <li>Data Transfer (Total: {summary['data_transfer_gb']} GB | {summary.get('data_transfer_rounded', '5 GB')})</li>
-            <li>Page Views ({_format_exact(summary['page_views'])})</li>
-            <li>Total Visits / Sessions ({_format_exact(summary['total_visits'])})</li>
-            <li>Unique Visitors / 30d Distinct ({_format_exact(summary.get('distinct_visitors', summary['total_visits']))} | {_format_num(summary.get('distinct_visitors', summary['total_visits']))})</li>
-            <li>Non-Pageview Requests ({_format_exact(summary['api_requests'])})</li>
-          </ol>
-        </li>
-        <li>Security Analytics (WAF Actions, Attack Types, Top Attacked URLs, Attacking IPs)</li>
-        <li>Performance (Bot Traffic %, 4xx/5xx Rates, P95 Response Latencies, Cache Hit Ratio)</li>
-        <li>DNS Analytics & SSL (Total Queries, NXDOMAIN Rate, Record Types, SSL Expiry)</li>
-      </ol>
-    </div>
-
-    <div class="section-title">HTTP Traffic – Requests & Visits</div>
-    <div style="font-size: 11px; color: #64748b; margin-bottom: 8px;">
-      Total visits (browser sessions): <b>{_format_exact(summary['total_visits'])}</b> ({_format_num(summary['total_visits'])}) &nbsp;|&nbsp; Distinct visitors (30-day HLL): <b>{_format_exact(summary.get('distinct_visitors', summary['total_visits']))}</b> ({_format_num(summary.get('distinct_visitors', summary['total_visits']))})
-    </div>
-
-    <div class="section-title" style="margin-top: 14px;">Requests Over Time</div>
+    <div class="section-title">Total Requests ({_format_cf_compact(summary['total_requests'])})</div>
     <div class="large-chart">
       <img src="{chart_requests_large}" alt="Requests over time">
     </div>
 
-    <div class="section-title" style="margin-top: 14px;">Visits Over Time</div>
+    <div class="section-title">API Requests &#8211; Top 5 Request Paths Over Time</div>
     <div class="large-chart">
-      <img src="{chart_visits_large}" alt="Visits over time">
+      {f'<img src="{chart_top_paths}" alt="Top 5 Request Paths">' if chart_top_paths else '<div style="font-size:10px;color:#64748b;padding:12px;">No path time-series available.</div>'}
     </div>
 
     <div class="kpi-grid">
       <div class="kpi-box">
-        <div class="kpi-box-val">{_format_exact(summary['total_requests'])}</div>
-        <div class="kpi-box-lbl">Total Requests ({_format_num(summary['total_requests'])})</div>
+        <div class="kpi-box-val">{_format_cf_compact(summary['total_requests'])}</div>
+        <div class="kpi-box-lbl">Total Requests</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val">{_format_exact(summary['api_requests'])}</div>
-        <div class="kpi-box-lbl">Non-Pageview Requests</div>
+        <div class="kpi-box-val">{_format_cf_compact(summary['total_visits'])}</div>
+        <div class="kpi-box-lbl">Total Visits</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val">{_format_exact(summary['page_views'])}</div>
+        <div class="kpi-box-val">{_format_cf_compact(summary['page_views'])}</div>
         <div class="kpi-box-lbl">Page Views</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val">{_format_exact(summary['total_visits'])}</div>
-        <div class="kpi-box-lbl">Total Visits ({_format_num(summary['total_visits'])})</div>
+        <div class="kpi-box-val">{_format_cf_compact(summary['distinct_visitors'])}</div>
+        <div class="kpi-box-lbl">Unique Visitors</div>
       </div>
     </div>
 
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 2 of 8</span>
-    </div>
+    {_page_footer(4)}
   </div>
 
-  <!-- ==================== PAGE 3 ==================== -->
+  <!-- ==================== PAGE 5: BANDWIDTH & HOSTNAMES ==================== -->
   <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b;">HTTP Traffic – Bandwidth & Pages ({tz_label})</div>
-    </div>
+    {_page_header()}
+    <div class="section-banner">HTTP Traffic &#8211; Bandwidth &amp; Data Transfer</div>
 
-    <div class="section-title">HTTP Traffic – Data Transfer ({summary['data_transfer_gb']} GB)</div>
+    <div class="section-title">Data Transfer ({summary['data_transfer_gb']} GB)</div>
     <div class="large-chart">
       <img src="{chart_data_transfer}" alt="Data transfer over time">
     </div>
 
-    <div class="section-title">HTTP Traffic – Page Views ({_format_exact(summary['page_views'])})</div>
+    <div class="section-banner" style="margin-top: 14px;">HTTP Traffic &#8211; API Requests &amp; Hostnames</div>
+    <div class="section-title">API Requests &#8211; Endpoint / Hostname Traffic View</div>
     <div class="large-chart">
-      <img src="{chart_pageviews}" alt="Page views over time">
+      {f'<img src="{chart_top_hosts}" alt="Top 5 Hostnames">' if chart_top_hosts else '<div style="font-size:10px;color:#64748b;padding:12px;">No hostname time-series available.</div>'}
     </div>
 
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 3 of 8</span>
-    </div>
-  </div>
-
-  <!-- ==================== PAGE 4 ==================== -->
-  <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b;">HTTP Traffic – API Requests & Hostnames ({tz_label})</div>
-    </div>
-
-    <div class="section-title">HTTP Traffic – Visits ({_format_exact(summary['total_visits'])})</div>
-    <div class="large-chart">
-      <img src="{chart_visits_large}" alt="Visits over time">
-    </div>
-
-    <div class="section-title">HTTP Traffic – Non-Pageview Requests ({_format_exact(summary['api_requests'])})</div>
-    <div style="font-size: 11px; color: #64748b; margin-bottom: 8px;">
-      API endpoints, static assets, redirects, and mitigated traffic (Total Requests minus Page Views).
-    </div>
-
-    <div class="large-chart">
-      <img src="{chart_api_reqs}" alt="API Requests over time">
-    </div>
-
-    <div class="section-title">Top Hostnames</div>
     <table class="data-table">
-      <thead>
-        <tr><th>#</th><th>Hostname / FQDN</th><th>Total Requests</th><th>Traffic Share</th></tr>
-      </thead>
+      <thead><tr><th>Hostname / FQDN</th><th>Proportion</th><th style="text-align:right;">Requests</th></tr></thead>
       <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td><b>{h['host']}</b></td><td>{_format_exact(h['count'])}</td><td>{round(h['count']/(summary.get('adaptive_total') or summary['total_requests'])*100, 1) if (summary.get('adaptive_total') or summary['total_requests']) else 0}%</td></tr>" for i, h in enumerate(breakdowns.get("top_hosts", [])[:5]))}
+        {"".join(f"<tr><td><b>{h['host']}</b></td><td><div style='background:#e2e8f0;height:6px;border-radius:3px;overflow:hidden;'><div style='background:#2563eb;height:100%;width:{min(100.0, h['count'] / (breakdowns.get('top_hosts', [{}])[0].get('count', 1) or 1) * 100):.1f}%;'></div></div></td><td style='text-align:right;font-weight:600;'>{_format_cf_compact(h['count'])}</td></tr>" for h in breakdowns.get("top_hosts", [])[:5])}
       </tbody>
     </table>
 
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 4 of 8</span>
-    </div>
+    {_page_footer(5)}
   </div>
 
-  <!-- ==================== PAGE 5 ==================== -->
+  <!-- ==================== PAGE 6: SECURITY TRAFFIC ANALYSIS ==================== -->
   <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b;">Security Analytics & WAF Protection ({tz_label})</div>
-    </div>
+    {_page_header()}
+    <div class="section-banner">Security Analytics &amp; WAF Protection</div>
 
-    <div class="section-title">Security Analytics – Action Breakdown</div>
+    <div class="section-title">WAF Action Breakdown &#8211; Mitigated / Served by Cloudflare / Served by Origin</div>
     <div class="kpi-grid">
       <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #b91c1c;">{_format_exact(summary['waf_blocked_requests'])}</div>
+        <div class="kpi-box-val">{_format_cf_compact(summary.get('adaptive_total', summary['total_requests']))}</div>
+        <div class="kpi-box-lbl">Total Analyzed</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-box-val" style="color: #dc2626;">{_format_cf_compact(summary.get('total_mitigated_cf', summary['waf_blocked_requests'] + summary['waf_challenged_requests']))}</div>
+        <div class="kpi-box-lbl">Mitigated by Cloudflare</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-box-val" style="color: #d97706;">{_format_cf_compact(summary.get('total_served_cf', 0))}</div>
+        <div class="kpi-box-lbl">Served by Cloudflare</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-box-val" style="color: #2563eb;">{_format_cf_compact(summary.get('total_served_origin', 0))}</div>
+        <div class="kpi-box-lbl">Served by Origin</div>
+      </div>
+    </div>
+
+    <div class="section-title">Allowed &amp; Mitigated Requests Over Time</div>
+    <div class="large-chart">
+      {f'<img src="{chart_traffic_split}" alt="Traffic Analysis Split">' if chart_traffic_split else f'<img src="{chart_waf_actions}" alt="WAF Actions Over Time">'}
+    </div>
+
+    <div class="section-title">WAF Action Totals</div>
+    <div class="kpi-grid">
+      <div class="kpi-box">
+        <div class="kpi-box-val" style="color: #b91c1c;">{_format_cf_compact(summary['waf_blocked_requests'])}</div>
         <div class="kpi-box-lbl">WAF Blocked</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #b45309;">{_format_exact(summary['waf_challenged_requests'])}</div>
+        <div class="kpi-box-val" style="color: #b45309;">{_format_cf_compact(summary['waf_challenged_requests'])}</div>
         <div class="kpi-box-lbl">WAF Challenged</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #15803d;">{_format_exact(summary['waf_allowed_requests'])}</div>
+        <div class="kpi-box-val" style="color: #15803d;">{_format_cf_compact(summary['waf_allowed_requests'])}</div>
         <div class="kpi-box-lbl">Clean / Allowed</div>
       </div>
       <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #2563eb;">{_format_exact(summary['waf_logged_requests'])}</div>
+        <div class="kpi-box-val" style="color: #2563eb;">{_format_cf_compact(summary['waf_logged_requests'])}</div>
         <div class="kpi-box-lbl">Logged / Monitored</div>
       </div>
     </div>
 
-    <div class="section-title">Traffic Analysis – WAF Actions Over Time</div>
-    <div class="large-chart">
-      <img src="{chart_waf_actions}" alt="WAF Actions Over Time">
-    </div>
-
-    <div class="section-title">Attack Analysis – Attack Types Over Time</div>
-    <div class="large-chart">
-      <img src="{chart_attack_types}" alt="Attack Types Over Time">
-    </div>
-
-    <div class="section-title" style="margin-top: 14px;">Top Attacked Endpoints / APIs</div>
-    <table class="data-table">
-      <thead>
-        <tr><th>#</th><th>Target Path / URL</th><th>Mitigated Hits</th><th>Threat Severity</th><th>Mitigation</th></tr>
-      </thead>
-      <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td><code>{p['path']}</code></td><td>{_format_exact(p['count'])}</td><td><span class='badge badge-red'>High Threat</span></td><td><span class='badge badge-amber'>Mitigated</span></td></tr>" for i, p in enumerate(breakdowns.get("top_attacked_paths", [])[:5]))}
-      </tbody>
-    </table>
-
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 5 of 8</span>
-    </div>
+    {_page_footer(6)}
   </div>
 
-  <!-- ==================== PAGE 6 ==================== -->
+  <!-- ==================== PAGE 7: BLOCKED REQUESTS BY COUNTRY ==================== -->
   <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b;">Threat Actors, Geolocation & Performance ({tz_label})</div>
-    </div>
-
-    <div class="section-title">Bot & Threat Classification</div>
-    <div class="kpi-grid">
-      <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #b91c1c;">{summary['bot_traffic_pct']}%</div>
-        <div class="kpi-box-lbl">WAF Attack / Threat %</div>
-      </div>
-      <div class="kpi-box">
-        <div class="kpi-box-val">{summary['rate_4xx']}%</div>
-        <div class="kpi-box-lbl">4xx Client Error Rate</div>
-      </div>
-      <div class="kpi-box">
-        <div class="kpi-box-val">{summary['rate_5xx']}%</div>
-        <div class="kpi-box-lbl">5xx Server Error Rate</div>
-      </div>
-      <div class="kpi-box">
-        <div class="kpi-box-val">{summary['p95_edge_ms']} ms</div>
-        <div class="kpi-box-lbl">P95 Response Time</div>
-      </div>
-    </div>
-
-    <div class="section-title">WAF Attack Analysis &#8211; Attack Score Classification Over Time</div>
-    <div class="large-chart">
-      <img src="{chart_bot_traffic}" alt="WAF Attack Score Classification Over Time">
-    </div>
-
-    <div class="section-title">Top Statistics</div>
-    <div class="large-chart" style="text-align: center; padding: 20px;">
-      <div style="display: inline-grid; grid-template-columns: repeat(3, 1fr); gap: 20px; max-width: 100%;">
-        <div style="text-align: center;">
-          <div style="font-size: 24px; font-weight: 800; color: #b91c1c;">{_format_exact(summary['waf_blocked_requests'])}</div>
-          <div style="font-size: 11px; color: #64748b; font-weight: 600;">WAF Blocked</div>
-        </div>
-        <div style="text-align: center;">
-          <div style="font-size: 24px; font-weight: 800; color: #b45309;">{_format_exact(summary['waf_challenged_requests'])}</div>
-          <div style="font-size: 11px; color: #64748b; font-weight: 600;">WAF Challenged</div>
-        </div>
-        <div style="text-align: center;">
-          <div style="font-size: 24px; font-weight: 800; color: #15803d;">{_format_exact(summary['waf_allowed_requests'])}</div>
-          <div style="font-size: 11px; color: #64748b; font-weight: 600;">Clean / Allowed</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="section-title">Top Attacking IP Addresses</div>
-    <table class="data-table">
-      <thead>
-        <tr><th>#</th><th>Client IP Address</th><th>Geo Country</th><th>Mitigated Attacks</th><th>Action Taken</th></tr>
-      </thead>
-      <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td><b>{ip['ip']}</b></td><td>{ip['country']}</td><td>{_format_exact(ip['count'])}</td><td><span class='badge badge-red'>Block</span></td></tr>" for i, ip in enumerate(breakdowns.get("top_attacking_ips", [])[:5]))}
-      </tbody>
-    </table>
-
-    <div class="section-title" style="margin-top: 12px;">Top Origin Countries</div>
-    <table class="data-table">
-      <thead>
-        <tr><th>#</th><th>Country</th><th>Total Requests</th><th>Percentage</th></tr>
-      </thead>
-      <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td>{c['country']}</td><td>{_format_exact(c['count'])}</td><td>{round(c['count']/(summary.get('adaptive_total') or summary['total_requests'])*100, 1) if (summary.get('adaptive_total') or summary['total_requests']) else 0}%</td></tr>" for i, c in enumerate(breakdowns.get("top_countries", [])[:5]))}
-      </tbody>
-    </table>
-
-    <div class="section-title" style="margin-top: 12px;">Performance & Origin Response Benchmarks</div>
-    <table class="data-table">
-      <thead>
-        <tr><th>Performance Metric</th><th>Observed Value</th><th>SLO Target</th><th>Health Status</th></tr>
-      </thead>
-      <tbody>
-        <tr><td>P95 Edge Response Time</td><td><b>{summary['p95_edge_ms']} ms</b></td><td>&lt; 500 ms</td><td><span class="badge badge-green">Healthy</span></td></tr>
-        <tr><td>P95 Origin Response Time</td><td><b>{summary['p95_origin_ms']} ms</b></td><td>&lt; 800 ms</td><td><span class="badge badge-green">Healthy</span></td></tr>
-        <tr><td>Percent Cached (Bandwidth Saved)</td><td><b>{summary.get('percent_cached_bytes', 19.38)}%</b></td><td>Informational</td><td><span class="badge badge-blue">Observed</span></td></tr>
-        <tr><td>Cache Hit Ratio (Cacheable Requests)</td><td><b>{summary.get('cache_hit_ratio_eligible', summary['cache_hit_ratio'])}%</b></td><td>&gt; 30%</td><td><span class="badge {'badge-green' if summary.get('cache_hit_ratio_eligible', summary['cache_hit_ratio']) >= 30 else 'badge-amber'}">{'Healthy' if summary.get('cache_hit_ratio_eligible', summary['cache_hit_ratio']) >= 30 else 'Investigate'}</span></td></tr>
-        <tr><td>Cache Hit Ratio (All Requests)</td><td><b>{summary['cache_hit_ratio']}%</b></td><td>Informational</td><td><span class="badge badge-blue">Observed</span></td></tr>
-        <tr><td>4xx Client Error Rate</td><td><b>{summary['rate_4xx']}%</b></td><td>&lt; 5.0%</td><td><span class="badge {'badge-green' if summary['rate_4xx'] < 5 else 'badge-amber'}">{'Healthy' if summary['rate_4xx'] < 5 else 'Investigate'}</span></td></tr>
-        <tr><td>5xx Server Error Rate</td><td><b>{summary['rate_5xx']}%</b></td><td>&lt; 1.0%</td><td><span class="badge {'badge-green' if summary['rate_5xx'] < 1 else 'badge-red'}">{'Healthy' if summary['rate_5xx'] < 1 else 'Investigate'}</span></td></tr>
-      </tbody>
-    </table>
-
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 6 of 8</span>
-    </div>
+    {_page_header()}
+    <div class="section-title">Blocked Requests by Country</div>
+    {_render_proportion_table(breakdowns.get("blocked_countries", []), name_key="country", count_key="count", name_header="Country", max_rows=25)}
+    {_page_footer(7)}
   </div>
 
-  <!-- ==================== PAGE 7 ==================== -->
+  <!-- ==================== PAGE 8: TOP ATTACK TYPES & ATTACKED URLS ==================== -->
   <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b;">DNS Queries Analytics ({tz_label})</div>
-    </div>
-
-    <div class="section-title">DNS Resolution Health</div>
-    <div class="kpi-grid">
-      <div class="kpi-box">
-        <div class="kpi-box-val">{_format_exact(summary['total_dns_queries'])}</div>
-        <div class="kpi-box-lbl">Total DNS ({_format_num(summary['total_dns_queries'])})</div>
-      </div>
-      <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #15803d;">{_format_exact(summary['count_noerror'])}</div>
-        <div class="kpi-box-lbl">NOERROR Queries</div>
-      </div>
-      <div class="kpi-box">
-        <div class="kpi-box-val" style="color: #b45309;">{_format_exact(summary['count_nxdomain'])}</div>
-        <div class="kpi-box-lbl">NXDOMAIN Queries</div>
-      </div>
-      <div class="kpi-box">
-        <div class="kpi-box-val">{summary['nxdomain_rate']}%</div>
-        <div class="kpi-box-lbl">NXDOMAIN Rate</div>
-      </div>
-    </div>
-
-    <div class="section-title">DNS Queries by Response Code &#8211; NOERROR</div>
+    {_page_header()}
+    <div class="section-title">Top Attack Types (WAF Attack Score)</div>
     <div class="large-chart">
-      <img src="{chart_dns_noerror}" alt="DNS Queries by Response Code — NOERROR">
+      {f'<img src="{chart_waf_attack_score}" alt="WAF Attack Score Over Time">' if chart_waf_attack_score else '<div style="font-size:10px;color:#64748b;padding:10px;">WAF Attack Score requires Enterprise plan.</div>'}
+      {waf_score_dist_bar}
     </div>
 
-    <div class="section-title">DNS Queries by Response Code &#8211; NXDOMAIN</div>
-    <div class="large-chart">
-      <img src="{chart_dns_nxdomain}" alt="DNS Queries by Response Code — NXDOMAIN">
-    </div>
-
-    <div class="section-title">Top Queried Domains & Records</div>
-    <table class="data-table">
-      <thead>
-        <tr><th>#</th><th>Query Name / Record</th><th>Total Query Volume</th><th>Query Share</th></tr>
-      </thead>
-      <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td><b>{d['name']}</b></td><td>{_format_exact(d['count'])}</td><td>{round(d['count']/summary['total_dns_queries']*100, 1) if summary['total_dns_queries'] else 0}%</td></tr>" for i, d in enumerate(breakdowns.get("dns_by_name", [])[:10]))}
-      </tbody>
-    </table>
-
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 7 of 8</span>
-    </div>
+    <div class="section-title">Top Attacked URLs / APIs</div>
+    {_render_proportion_table(breakdowns.get("top_attacked_paths", []), name_key="path", count_key="count", name_header="Target Path / URL", max_rows=16)}
+    {_page_footer(8)}
   </div>
 
-  <!-- ==================== PAGE 8 ==================== -->
+  <!-- ==================== PAGE 9: BOT ANALYSIS & TOP BOT IPS ==================== -->
   <div class="page">
-    <div class="header">
-      <div class="logo-container">
-        <div class="logo-icon">SG</div>
-        <div class="logo-text">
-          <span class="logo-title">SGeBIZ</span>
-          <span class="logo-subtitle">Breaking Business Boundaries</span>
-        </div>
-      </div>
-      <div style="font-size: 10.5px; color: #64748b;">DNS Records & SSL Posture ({tz_label})</div>
-    </div>
+    {_page_header()}
+    <div class="section-banner">Threats, Geolocation &amp; Performance</div>
 
-    <div class="section-title">DNS Queries by Record Type</div>
+    <div class="section-title">Bot Analysis &#8211; Requests Made by Bots &amp; Humans</div>
     <div class="large-chart">
-      <img src="{chart_dns_types}" alt="DNS Record Types Over Time">
+      {f'<img src="{chart_bot_traffic}" alt="Bot Analysis Over Time">' if chart_bot_traffic else '<div style="font-size:10px;color:#64748b;padding:10px;">No bot classification data available.</div>'}
+      {bot_src_bar}
     </div>
 
-    <table class="data-table">
-      <thead>
-        <tr><th>#</th><th>Record Type</th><th>Query Count</th><th>Percentage</th></tr>
-      </thead>
-      <tbody>
-        {"".join(f"<tr><td>{i+1}</td><td><span class='badge badge-blue'>{r['type']}</span></td><td>{_format_exact(r['count'])}</td><td>{round(r['count']/summary['total_dns_queries']*100, 1) if summary['total_dns_queries'] else 0}%</td></tr>" for i, r in enumerate(breakdowns.get("dns_by_type", [])[:8]))}
-      </tbody>
-    </table>
+    <div class="section-title">Top Bot / Attacking Source IPs</div>
+    {_render_proportion_table(breakdowns.get("top_bot_ips", []), name_key="ip", count_key="count", name_header="Source IP", max_rows=16)}
+    {_page_footer(9)}
+  </div>
 
-    <div class="section-title" style="margin-top: 18px;">SSL/TLS Configuration & Certificate Expiry</div>
-    <table class="data-table">
-      <thead>
-        <tr><th>Covered Hostnames</th><th>Issuer CA</th><th>Expiration Date</th><th>Status</th></tr>
-      </thead>
-      <tbody>
-        {"".join(f"<tr><td><b>{', '.join(c['hosts'][:2])}</b></td><td>{c['issuer']}</td><td>{c['expires_on'][:10]}</td><td><span class='badge badge-green'>Active</span></td></tr>" for c in summary.get("certificates", [])[:4]) or "<tr><td colspan='4'>Universal SSL Managed by Cloudflare</td></tr>"}
-      </tbody>
-    </table>
+  <!-- ==================== PAGE 10: TOP COUNTRIES, TTFB & STATUS CODES ==================== -->
+  <div class="page">
+    {_page_header()}
+    <div class="section-title">Top Traffic Countries</div>
+    {_render_proportion_table(breakdowns.get("top_countries", []), name_key="country", count_key="count", name_header="Country", max_rows=10)}
 
-    <div class="section-title" style="margin-top: 16px;">Protocol Hardening Status</div>
+    <div class="section-title">Edge TTFB Percentiles (p50: {summary.get('p50_edge_ms', 0)} ms · p95: {summary['p95_edge_ms']} ms · p99: {summary.get('p99_edge_ms', 0)} ms)</div>
+    <div class="large-chart" style="margin-bottom: 8px;">
+      {f'<img src="{chart_ttfb}" alt="Edge TTFB percentiles">' if chart_ttfb else '<div style="font-size:10px;color:#64748b;padding:10px;">No TTFB series available.</div>'}
+    </div>
+
+    <div class="section-title">Requests by Status Code</div>
+    <div class="large-chart" style="margin-bottom: 4px;">
+      {f'<img src="{chart_status_codes}" alt="Requests by status code">' if chart_status_codes else '<div style="font-size:10px;color:#64748b;padding:10px;">No status code series available.</div>'}
+    </div>
+    {_page_footer(10)}
+  </div>
+
+  <!-- ==================== PAGE 11: CACHE STATUS & DNS ANALYTICS ==================== -->
+  <div class="page">
+    {_page_header()}
+    <div class="section-title">Requests by Cache Status</div>
+    <div class="large-chart" style="margin-bottom: 8px;">
+      {f'<img src="{chart_cache_status}" alt="Requests by cache status">' if chart_cache_status else '<div style="font-size:10px;color:#64748b;padding:10px;">No cache status series available.</div>'}
+    </div>
+
+    <div class="section-banner">DNS Queries Analytics</div>
+    <div class="section-title">DNS Queries Over Time ({_format_cf_compact(summary['total_dns_queries'])})</div>
+    <div class="large-chart" style="margin-bottom: 8px;">
+      <img src="{chart_dns_total}" alt="DNS queries over time">
+    </div>
+
+    <div class="section-title">DNS NOERROR &amp; NXDOMAIN Rate ({_format_cf_compact(summary['count_noerror'])} NOERROR · {_format_cf_compact(summary['count_nxdomain'])} NXDOMAIN)</div>
+    <div class="large-chart" style="margin-bottom: 4px;">
+      <img src="{chart_dns_codes_bar}" alt="DNS Queries by Response Code">
+    </div>
+    {_page_footer(11)}
+  </div>
+
+  <!-- ==================== PAGE 12: TOP DNS NAMES & SSL/TLS POSTURE ==================== -->
+  <div class="page">
+    {_page_header()}
+    <div class="section-banner">DNS Records &amp; SSL/TLS Posture</div>
+
+    <div class="section-title">Top Queried Domains / DNS Names</div>
+    {_render_proportion_table(breakdowns.get("dns_by_name", []), name_key="name", count_key="count", name_header="Query Name", max_rows=10)}
+
+    <div class="section-title">DNS Query Overview (Top 5 Names)</div>
+    <div class="large-chart" style="margin-bottom: 8px;">
+      {f'<img src="{chart_dns_top_names}" alt="DNS Query Overview">' if chart_dns_top_names else '<div style="font-size:10px;color:#64748b;padding:10px;">No DNS query name series available.</div>'}
+    </div>
+
+    <div class="section-title">SSL/TLS Version &amp; Protocol Configuration (Traffic Served Over TLS)</div>
+    <div class="large-chart" style="padding: 8px 12px; margin-bottom: 8px;">
+      {ssl_bar_html or '<div style="font-size:10px;color:#64748b;">No TLS protocol data available.</div>'}
+    </div>
+
     <div class="kpi-grid">
       <div class="kpi-box">
         <div class="kpi-box-val">{summary['min_tls_version']}</div>
-        <div class="kpi-box-lbl">Minimum TLS Allowed</div>
+        <div class="kpi-box-lbl">Minimum TLS</div>
       </div>
       <div class="kpi-box">
         <div class="kpi-box-val" style="color: #15803d;">{summary['tls_1_3'].upper()}</div>
-        <div class="kpi-box-lbl">TLS 1.3 State</div>
+        <div class="kpi-box-lbl">TLS 1.3</div>
       </div>
       <div class="kpi-box">
         <div class="kpi-box-val">{summary.get('ssl_mode', 'N/A')}</div>
@@ -1115,11 +1242,7 @@ def render_html_report(data: dict[str, Any]) -> str:
         <div class="kpi-box-lbl">Automatic HTTPS</div>
       </div>
     </div>
-
-    <div class="footer">
-      <span>Aegis Cloudflare Security Analytics</span>
-      <span>Page 8 of 8</span>
-    </div>
+    {_page_footer(12)}
   </div>
 
 </body>

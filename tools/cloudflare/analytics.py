@@ -376,8 +376,24 @@ def fetch_zone_report_data(
             filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
           ) {
             quantiles {
+              edgeTimeToFirstByteMsP50
               edgeTimeToFirstByteMsP95
+              edgeTimeToFirstByteMsP99
               originResponseDurationMsP95
+            }
+          }
+          ttfbDaily: httpRequestsAdaptiveGroups(
+            limit: 45
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [date_ASC]
+          ) {
+            dimensions {
+              date
+            }
+            quantiles {
+              edgeTimeToFirstByteMsP50
+              edgeTimeToFirstByteMsP95
+              edgeTimeToFirstByteMsP99
             }
           }
           statusCodes: httpRequestsAdaptiveGroups(
@@ -388,6 +404,40 @@ def fetch_zone_report_data(
             count
             dimensions {
               edgeResponseStatus
+            }
+          }
+          statusDaily: httpRequestsAdaptiveGroups(
+            limit: 1000
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [date_ASC]
+          ) {
+            count
+            dimensions {
+              date
+              edgeResponseStatus
+            }
+          }
+          cacheDaily: httpRequestsAdaptiveGroups(
+            limit: 500
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [date_ASC]
+          ) {
+            count
+            dimensions {
+              date
+              cacheStatus
+            }
+          }
+          trafficSplitDaily: httpRequestsAdaptiveGroups(
+            limit: 1000
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [date_ASC]
+          ) {
+            count
+            dimensions {
+              date
+              securityAction
+              cacheStatus
             }
           }
           securityActions: httpRequestsAdaptiveGroups(
@@ -452,13 +502,33 @@ def fetch_zone_report_data(
             }
           }
           topCountries: httpRequestsAdaptiveGroups(
-            limit: 10
+            limit: 25
             filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
             orderBy: [count_DESC]
           ) {
             count
             dimensions {
               clientCountryName
+            }
+          }
+          blockedCountries: httpRequestsAdaptiveGroups(
+            limit: 50
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, securityAction_in: ["block", "drop", "challenge", "jschallenge", "managed_challenge", "bic"]}
+            orderBy: [count_DESC]
+          ) {
+            count
+            dimensions {
+              clientCountryName
+            }
+          }
+          topPaths: httpRequestsAdaptiveGroups(
+            limit: 5
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [count_DESC]
+          ) {
+            count
+            dimensions {
+              clientRequestPath
             }
           }
           topHosts: httpRequestsAdaptiveGroups(
@@ -524,6 +594,16 @@ def fetch_zone_report_data(
               wafAttackScoreClass
             }
           }
+          topExploitPaths: httpRequestsAdaptiveGroups(
+            limit: 40
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, wafAttackScoreClass: "attack"}
+            orderBy: [count_DESC]
+          ) {
+            count
+            dimensions {
+              clientRequestPath
+            }
+          }
         }
       }
     }
@@ -533,6 +613,7 @@ def fetch_zone_report_data(
         cached_waf = cache.get(zone_id, "waf_scores", waf_variables)
         if cached_waf and cached_waf.get("wafScoreClasses"):
             adaptive_data["wafScoreClasses"] = cached_waf["wafScoreClasses"]
+            adaptive_data["topExploitPaths"] = cached_waf.get("topExploitPaths", [])
         else:
             try:
                 resp_waf = requests.post(
@@ -546,8 +627,12 @@ def fetch_zone_report_data(
                     z_waf = raw_waf.get("viewer", {}).get("zones", [])
                     if z_waf and z_waf[0].get("wafScoreClasses"):
                         adaptive_data["wafScoreClasses"] = z_waf[0]["wafScoreClasses"]
+                        adaptive_data["topExploitPaths"] = z_waf[0].get("topExploitPaths", [])
                         if cache:
-                            cache.set(zone_id, "waf_scores", waf_variables, {"wafScoreClasses": z_waf[0]["wafScoreClasses"]})
+                            cache.set(zone_id, "waf_scores", waf_variables, {
+                                "wafScoreClasses": z_waf[0]["wafScoreClasses"],
+                                "topExploitPaths": z_waf[0].get("topExploitPaths", []),
+                            })
             except Exception:
                 pass
     else:
@@ -563,6 +648,143 @@ def fetch_zone_report_data(
                 z_waf = raw_waf.get("viewer", {}).get("zones", [])
                 if z_waf and z_waf[0].get("wafScoreClasses"):
                     adaptive_data["wafScoreClasses"] = z_waf[0]["wafScoreClasses"]
+                    adaptive_data["topExploitPaths"] = z_waf[0].get("topExploitPaths", [])
+        except Exception:
+            pass
+
+    # 2c. Optional: Query Bot Management & Top Bot IPs (gracefully ignored if not licensed)
+    bot_mgmt_data: dict[str, Any] = {}
+    bot_mgmt_query = """
+    query GetBotMgmt($zoneTag: string, $dtStart: Time, $dtEnd: Time) {
+      viewer {
+        zones(filter: {zoneTag: $zoneTag}) {
+          botDecisionsDaily: httpRequestsAdaptiveGroups(
+            limit: 500
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [date_ASC]
+          ) {
+            count
+            dimensions {
+              date
+              botManagementDecision
+            }
+          }
+          botSources: httpRequestsAdaptiveGroups(
+            limit: 15
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd}
+            orderBy: [count_DESC]
+          ) {
+            count
+            dimensions {
+              botScoreSrcName
+            }
+          }
+          topBotIPs: httpRequestsAdaptiveGroups(
+            limit: 25
+            filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, botManagementDecision_in: ["automated", "likely_automated"]}
+            orderBy: [count_DESC]
+          ) {
+            count
+            dimensions {
+              clientIP
+              clientCountryName
+            }
+          }
+        }
+      }
+    }
+    """
+    try:
+        cached_bm = cache.get(zone_id, "bot_mgmt", waf_variables) if cache else None
+        if cached_bm:
+            bot_mgmt_data = cached_bm
+        else:
+            resp_bm = requests.post(
+                GRAPHQL_ENDPOINT,
+                headers=headers,
+                json={"query": bot_mgmt_query, "variables": waf_variables},
+                timeout=25,
+            )
+            if resp_bm.status_code == 200:
+                raw_bm = resp_bm.json().get("data") or {}
+                z_bm = raw_bm.get("viewer", {}).get("zones", [])
+                if z_bm and z_bm[0].get("botDecisionsDaily"):
+                    bot_mgmt_data = z_bm[0]
+                    if cache:
+                        cache.set(zone_id, "bot_mgmt", waf_variables, bot_mgmt_data)
+    except Exception:
+        pass
+
+    # 2d. Top 5 Paths & Top 5 Hosts time-series
+    top5_paths = [p.get("dimensions", {}).get("clientRequestPath") for p in adaptive_data.get("topPaths", [])[:5] if p.get("dimensions", {}).get("clientRequestPath")]
+    top_paths_ts: list[dict[str, Any]] = []
+    if top5_paths:
+        paths_ts_query = """
+        query GetTopPathsTS($zoneTag: string, $dtStart: Time, $dtEnd: Time, $paths: [string!]) {
+          viewer {
+            zones(filter: {zoneTag: $zoneTag}) {
+              pathsDaily: httpRequestsAdaptiveGroups(
+                limit: 300
+                filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, clientRequestPath_in: $paths}
+                orderBy: [date_ASC]
+              ) {
+                count
+                dimensions {
+                  date
+                  clientRequestPath
+                }
+              }
+            }
+          }
+        }
+        """
+        try:
+            resp_pts = requests.post(
+                GRAPHQL_ENDPOINT,
+                headers=headers,
+                json={"query": paths_ts_query, "variables": {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end, "paths": top5_paths}},
+                timeout=25,
+            )
+            if resp_pts.status_code == 200:
+                z_pts = (resp_pts.json().get("data") or {}).get("viewer", {}).get("zones", [])
+                if z_pts:
+                    top_paths_ts = z_pts[0].get("pathsDaily", [])
+        except Exception:
+            pass
+
+    top5_hosts = [h.get("dimensions", {}).get("clientRequestHTTPHost") for h in adaptive_data.get("topHosts", [])[:5] if h.get("dimensions", {}).get("clientRequestHTTPHost")]
+    top_hosts_ts: list[dict[str, Any]] = []
+    if top5_hosts:
+        hosts_ts_query = """
+        query GetTopHostsTS($zoneTag: string, $dtStart: Time, $dtEnd: Time, $hosts: [string!]) {
+          viewer {
+            zones(filter: {zoneTag: $zoneTag}) {
+              hostsDaily: httpRequestsAdaptiveGroups(
+                limit: 300
+                filter: {datetime_geq: $dtStart, datetime_leq: $dtEnd, clientRequestHTTPHost_in: $hosts}
+                orderBy: [date_ASC]
+              ) {
+                count
+                dimensions {
+                  date
+                  clientRequestHTTPHost
+                }
+              }
+            }
+          }
+        }
+        """
+        try:
+            resp_hts = requests.post(
+                GRAPHQL_ENDPOINT,
+                headers=headers,
+                json={"query": hosts_ts_query, "variables": {"zoneTag": zone_id, "dtStart": datetime_start, "dtEnd": datetime_end, "hosts": top5_hosts}},
+                timeout=25,
+            )
+            if resp_hts.status_code == 200:
+                z_hts = (resp_hts.json().get("data") or {}).get("viewer", {}).get("zones", [])
+                if z_hts:
+                    top_hosts_ts = z_hts[0].get("hostsDaily", [])
         except Exception:
             pass
 
@@ -592,13 +814,23 @@ def fetch_zone_report_data(
             }
           }
           dnsByName: dnsAnalyticsAdaptiveGroups(
-            limit: 10
+            limit: 50
             filter: {date_geq: $dateStart, date_leq: $dateEnd}
             orderBy: [count_DESC]
           ) {
             count
             dimensions {
               queryName
+            }
+          }
+          dnsTotalDaily: dnsAnalyticsAdaptiveGroups(
+            limit: 45
+            filter: {date_geq: $dateStart, date_leq: $dateEnd}
+            orderBy: [date_ASC]
+          ) {
+            count
+            dimensions {
+              date
             }
           }
         }
@@ -910,6 +1142,43 @@ def fetch_zone_report_data(
             if z:
                 dns_types_ts = z[0].get("dnsTypesDaily", [])
 
+    # 5f. Top 5 DNS Query Names Time-Series (for DNS Query Overview chart)
+    top5_dns_names = [n.get("dimensions", {}).get("queryName") for n in dns_data.get("dnsByName", [])[:5] if n.get("dimensions", {}).get("queryName")]
+    dns_top_names_ts: list[dict[str, Any]] = []
+    if top5_dns_names:
+        dns_names_ts_query = """
+        query GetDnsNamesTS($zoneTag: string, $dateStart: string, $dateEnd: string, $names: [string!]) {
+          viewer {
+            zones(filter: {zoneTag: $zoneTag}) {
+              dnsNamesDaily: dnsAnalyticsAdaptiveGroups(
+                limit: 300
+                filter: {date_geq: $dateStart, date_leq: $dateEnd, queryName_in: $names}
+                orderBy: [date_ASC]
+              ) {
+                count
+                dimensions {
+                  date
+                  queryName
+                }
+              }
+            }
+          }
+        }
+        """
+        try:
+            resp_dnts = requests.post(
+                GRAPHQL_ENDPOINT,
+                headers=headers,
+                json={"query": dns_names_ts_query, "variables": {"zoneTag": zone_id, "dateStart": dns_date_start, "dateEnd": dns_date_end, "names": top5_dns_names}},
+                timeout=30,
+            )
+            if resp_dnts.status_code == 200:
+                z_dnts = (resp_dnts.json().get("data") or {}).get("viewer", {}).get("zones", [])
+                if z_dnts:
+                    dns_top_names_ts = z_dnts[0].get("dnsNamesDaily", [])
+        except Exception:
+            pass
+
     # 6. Query SSL & TLS Settings
     min_tls = "1.2"
     tls13 = "on"
@@ -971,6 +1240,10 @@ def fetch_zone_report_data(
         bot_ts=bot_ts,
         dns_codes_ts=dns_codes_ts,
         dns_types_ts=dns_types_ts,
+        bot_mgmt_data=bot_mgmt_data,
+        top_paths_ts=top_paths_ts,
+        top_hosts_ts=top_hosts_ts,
+        dns_top_names_ts=dns_top_names_ts,
     )
 
 
@@ -995,6 +1268,10 @@ def _compute_aggregated_metrics(
     bot_ts: list[dict[str, Any]] | None = None,
     dns_codes_ts: list[dict[str, Any]] | None = None,
     dns_types_ts: list[dict[str, Any]] | None = None,
+    bot_mgmt_data: dict[str, Any] | None = None,
+    top_paths_ts: list[dict[str, Any]] | None = None,
+    top_hosts_ts: list[dict[str, Any]] | None = None,
+    dns_top_names_ts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute aggregated metrics from Cloudflare GraphQL datasets.
 
@@ -1090,10 +1367,95 @@ def _compute_aggregated_metrics(
     rate_4xx = round((count_4xx / adaptive_total * 100), 2) if adaptive_total > 0 else 0.0
     rate_5xx = round((count_5xx / adaptive_total * 100), 2) if adaptive_total > 0 else 0.0
 
-    # Quantiles
+    # Quantiles (p50, p95, p99)
     quantiles_data = (adaptive_data.get("quantiles", []) or [{}])[0].get("quantiles", {})
+    p50_edge_ms = quantiles_data.get("edgeTimeToFirstByteMsP50", 0)
     p95_edge_ms = quantiles_data.get("edgeTimeToFirstByteMsP95", 0)
+    p99_edge_ms = quantiles_data.get("edgeTimeToFirstByteMsP99", 0)
     p95_origin_ms = quantiles_data.get("originResponseDurationMsP95", 0)
+
+    # Edge TTFB percentiles daily series
+    ttfb_daily = adaptive_data.get("ttfbDaily", [])
+    ttfb_dates = [item.get("dimensions", {}).get("date", "") for item in ttfb_daily if item.get("dimensions", {}).get("date")]
+    ttfb_p50_series = [item.get("quantiles", {}).get("edgeTimeToFirstByteMsP50", 0) for item in ttfb_daily if item.get("dimensions", {}).get("date")]
+    ttfb_p95_series = [item.get("quantiles", {}).get("edgeTimeToFirstByteMsP95", 0) for item in ttfb_daily if item.get("dimensions", {}).get("date")]
+    ttfb_p99_series = [item.get("quantiles", {}).get("edgeTimeToFirstByteMsP99", 0) for item in ttfb_daily if item.get("dimensions", {}).get("date")]
+
+    # Status code classes daily series (1xx, 2xx, 3xx, 4xx, 5xx)
+    status_daily = adaptive_data.get("statusDaily", [])
+    status_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in status_daily if item.get("dimensions", {}).get("date")))
+    status_class_series: dict[str, list[int]] = {"1xx": [], "2xx": [], "3xx": [], "4xx": [], "5xx": []}
+    for d in status_dates:
+        buckets = {"1xx": 0, "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+        for item in status_daily:
+            if item.get("dimensions", {}).get("date") != d:
+                continue
+            code = item.get("dimensions", {}).get("edgeResponseStatus", 0) or 0
+            cnt = item.get("count", 0) or 0
+            if 100 <= code < 200:
+                buckets["1xx"] += cnt
+            elif 200 <= code < 300:
+                buckets["2xx"] += cnt
+            elif 300 <= code < 400:
+                buckets["3xx"] += cnt
+            elif 400 <= code < 500:
+                buckets["4xx"] += cnt
+            elif 500 <= code < 600:
+                buckets["5xx"] += cnt
+        for k in status_class_series:
+            status_class_series[k].append(buckets[k])
+
+    # Cache status daily series (None, Dynamic, Hit, Revalidated, Miss)
+    cache_daily = adaptive_data.get("cacheDaily", [])
+    cache_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in cache_daily if item.get("dimensions", {}).get("date")))
+    cache_status_series: dict[str, list[int]] = {"None": [], "Dynamic": [], "Hit": [], "Revalidated": [], "Miss": []}
+    for d in cache_dates:
+        cb_map = {"none": 0, "dynamic": 0, "hit": 0, "revalidated": 0, "miss": 0}
+        for item in cache_daily:
+            if item.get("dimensions", {}).get("date") != d:
+                continue
+            st = str(item.get("dimensions", {}).get("cacheStatus", "")).lower()
+            if st in cb_map:
+                cb_map[st] += item.get("count", 0) or 0
+        cache_status_series["None"].append(cb_map["none"])
+        cache_status_series["Dynamic"].append(cb_map["dynamic"])
+        cache_status_series["Hit"].append(cb_map["hit"])
+        cache_status_series["Revalidated"].append(cb_map["revalidated"])
+        cache_status_series["Miss"].append(cb_map["miss"])
+
+    # 3-way Security Traffic Analysis (Mitigated by Cloudflare, Served by Cloudflare, Served by origin)
+    mitigated_actions = {"block", "drop", "challenge", "jschallenge", "managed_challenge", "bic"}
+    cf_served_cache = {"hit", "revalidated", "stale"}
+    traffic_split_daily = adaptive_data.get("trafficSplitDaily", [])
+    traffic_split_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in traffic_split_daily if item.get("dimensions", {}).get("date")))
+    traffic_split_series: dict[str, list[int]] = {
+        "Mitigated by Cloudflare": [],
+        "Served by Cloudflare": [],
+        "Served by origin": [],
+    }
+    for d in traffic_split_dates:
+        m_cnt = 0
+        cf_cnt = 0
+        orig_cnt = 0
+        for item in traffic_split_daily:
+            if item.get("dimensions", {}).get("date") != d:
+                continue
+            dims = item.get("dimensions", {})
+            act = str(dims.get("securityAction", "")).lower()
+            cst = str(dims.get("cacheStatus", "")).lower()
+            cnt = item.get("count", 0) or 0
+            if act in mitigated_actions:
+                m_cnt += cnt
+            elif cst in cf_served_cache:
+                cf_cnt += cnt
+            else:
+                orig_cnt += cnt
+        traffic_split_series["Mitigated by Cloudflare"].append(m_cnt)
+        traffic_split_series["Served by Cloudflare"].append(cf_cnt)
+        traffic_split_series["Served by origin"].append(orig_cnt)
+    total_mitigated_cf = sum(traffic_split_series["Mitigated by Cloudflare"])
+    total_served_cf = sum(traffic_split_series["Served by Cloudflare"])
+    total_served_origin = sum(traffic_split_series["Served by origin"])
 
     # Security actions (all from httpRequestsAdaptiveGroups)
     security_actions = adaptive_data.get("securityActions", [])
@@ -1197,6 +1559,53 @@ def _compute_aggregated_metrics(
                        and item.get("dimensions", {}).get("wafAttackScoreClass", "").lower() == btype)
             bot_series[btype].append(count)
 
+    # Bot Management (decisions + detection sources + top bot IPs)
+    bm = bot_mgmt_data or {}
+    bm_decisions_raw = bm.get("botDecisionsDaily", [])
+    bm_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in bm_decisions_raw if item.get("dimensions", {}).get("date")))
+    bm_series: dict[str, list[int]] = {"Likely automated": [], "Likely human": [], "Automated": [], "Verified bot": []}
+    bm_key_map = {"likely_automated": "Likely automated", "likely_human": "Likely human", "automated": "Automated", "verified_bot": "Verified bot"}
+    for d in bm_dates:
+        day_counts = {v: 0 for v in bm_key_map.values()}
+        for item in bm_decisions_raw:
+            if item.get("dimensions", {}).get("date") != d:
+                continue
+            dec = str(item.get("dimensions", {}).get("botManagementDecision", "")).lower()
+            if dec in bm_key_map:
+                day_counts[bm_key_map[dec]] += item.get("count", 0) or 0
+        for label in bm_series:
+            bm_series[label].append(day_counts[label])
+    bot_sources = [
+        {"source": str(item.get("dimensions", {}).get("botScoreSrcName", "Unknown")).replace("_", " ").title(), "count": item.get("count", 0)}
+        for item in bm.get("botSources", [])
+    ]
+
+    # Top 5 Paths & Top 5 Hosts multi-line series
+    def _pivot_ts(rows: list[dict[str, Any]], dim_key: str, max_items: int = 5) -> tuple[list[str], dict[str, list[int]]]:
+        if not rows:
+            return [], {}
+        p_dates = sorted(set(r.get("dimensions", {}).get("date", "") for r in rows if r.get("dimensions", {}).get("date")))
+        totals: dict[str, int] = {}
+        for r in rows:
+            k = r.get("dimensions", {}).get(dim_key, "")
+            if k:
+                totals[k] = totals.get(k, 0) + (r.get("count", 0) or 0)
+        top_keys = [k for k, _ in sorted(totals.items(), key=lambda x: x[1], reverse=True)[:max_items]]
+        series_out: dict[str, list[int]] = {k: [] for k in top_keys}
+        for d in p_dates:
+            for k in top_keys:
+                cnt = sum(r.get("count", 0) or 0 for r in rows if r.get("dimensions", {}).get("date") == d and r.get("dimensions", {}).get(dim_key) == k)
+                series_out[k].append(cnt)
+        return p_dates, series_out
+
+    top_paths_dates, top_paths_series = _pivot_ts(top_paths_ts or [], "clientRequestPath", 5)
+    top_hosts_dates, top_hosts_series = _pivot_ts(top_hosts_ts or [], "clientRequestHTTPHost", 5)
+    dns_top_names_dates, dns_top_names_series = _pivot_ts(dns_top_names_ts or [], "queryName", 5)
+
+    dns_total_daily = dns_data.get("dnsTotalDaily", [])
+    dns_total_dates = [item.get("dimensions", {}).get("date", "") for item in dns_total_daily if item.get("dimensions", {}).get("date")]
+    dns_total_series = [item.get("count", 0) for item in dns_total_daily if item.get("dimensions", {}).get("date")]
+
     # Process DNS Response Codes Time-Series (for NOERROR/NXDOMAIN charts)
     dns_codes_dates = sorted(set(item.get("dimensions", {}).get("date", "") for item in (dns_codes_ts or [])))
     dns_codes_series = {}
@@ -1254,8 +1663,13 @@ def _compute_aggregated_metrics(
             "bot_traffic_pct": bot_traffic_pct,
             "rate_4xx": rate_4xx,
             "rate_5xx": rate_5xx,
+            "p50_edge_ms": p50_edge_ms,
             "p95_edge_ms": p95_edge_ms,
+            "p99_edge_ms": p99_edge_ms,
             "p95_origin_ms": p95_origin_ms,
+            "total_mitigated_cf": total_mitigated_cf,
+            "total_served_cf": total_served_cf,
+            "total_served_origin": total_served_origin,
             "total_dns_queries": total_dns,
             "count_noerror": count_noerror,
             "count_nxdomain": count_nxdomain,
@@ -1286,11 +1700,35 @@ def _compute_aggregated_metrics(
             "dns_codes_series": dns_codes_series,
             "dns_types_dates": dns_types_dates,
             "dns_types_series": dns_types_series,
+            "ttfb_dates": ttfb_dates,
+            "ttfb_p50": ttfb_p50_series,
+            "ttfb_p95": ttfb_p95_series,
+            "ttfb_p99": ttfb_p99_series,
+            "status_dates": status_dates,
+            "status_class_series": status_class_series,
+            "cache_dates": cache_dates,
+            "cache_status_series": cache_status_series,
+            "traffic_split_dates": traffic_split_dates,
+            "traffic_split_series": traffic_split_series,
+            "bm_dates": bm_dates,
+            "bm_series": bm_series,
+            "top_paths_dates": top_paths_dates,
+            "top_paths_series": top_paths_series,
+            "top_hosts_dates": top_hosts_dates,
+            "top_hosts_series": top_hosts_series,
+            "dns_total_dates": dns_total_dates,
+            "dns_total_series": dns_total_series,
+            "dns_top_names_dates": dns_top_names_dates,
+            "dns_top_names_series": dns_top_names_series,
         },
         "breakdowns": {
             "top_countries": [
                 {"country": item.get("dimensions", {}).get("clientCountryName", "Unknown"), "count": item.get("count", 0)}
                 for item in adaptive_data.get("topCountries", [])
+            ],
+            "blocked_countries": [
+                {"country": item.get("dimensions", {}).get("clientCountryName", "Unknown"), "count": item.get("count", 0)}
+                for item in adaptive_data.get("blockedCountries", [])
             ],
             "top_hosts": [
                 {"host": item.get("dimensions", {}).get("clientRequestHTTPHost", "Unknown"), "count": item.get("count", 0)}
@@ -1298,7 +1736,7 @@ def _compute_aggregated_metrics(
             ],
             "top_attacked_paths": [
                 {"path": item.get("dimensions", {}).get("clientRequestPath", "Unknown"), "count": item.get("count", 0)}
-                for item in adaptive_data.get("topAttackedPaths", [])
+                for item in (adaptive_data.get("topExploitPaths") or adaptive_data.get("topAttackedPaths", []))
             ],
             "top_attacking_ips": [
                 {
@@ -1308,6 +1746,15 @@ def _compute_aggregated_metrics(
                 }
                 for item in adaptive_data.get("topAttackingIPs", [])
             ],
+            "top_bot_ips": [
+                {
+                    "ip": item.get("dimensions", {}).get("clientIP", "Unknown"),
+                    "country": item.get("dimensions", {}).get("clientCountryName", "Unknown"),
+                    "count": item.get("count", 0),
+                }
+                for item in (bm.get("topBotIPs") or adaptive_data.get("topAttackingIPs", []))
+            ],
+            "bot_sources": bot_sources,
             "top_attack_types": top_attack_types,
             "dns_by_type": [
                 {"type": item.get("dimensions", {}).get("queryType", "Unknown"), "count": item.get("count", 0)}

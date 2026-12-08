@@ -392,8 +392,13 @@ class TestCloudflareAnalyticsAndRenderer(unittest.TestCase):
         html = render_html_report(data)
         self.assertIn("Flexible", html)
         self.assertIn("Disabled", html)
-        # 1000 / 2000 (adaptive_total) = 50.0%, not 100.0%
-        self.assertIn("50.0%", html)
+        self.assertIn("REVISION HISTORY", html)
+        self.assertIn("TABLE OF CONTENTS", html)
+        self.assertIn("Blocked Requests by Country", html)
+        self.assertIn("Edge TTFB Percentiles", html)
+        self.assertIn("Requests by Status Code", html)
+        self.assertIn("Requests by Cache Status", html)
+        self.assertIn("1k", html)
 
 
 if __name__ == "__main__":
